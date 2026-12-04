@@ -95,6 +95,10 @@ function CheckoutForm() {
   }, []);
 
   const [settings, setSettings] = useState<ShopSettings>(DEFAULT_SETTINGS);
+
+  /** The text box needs both: Telnyx set up on the server, and the admin switch on. */
+
+  const showTextBox = smsEnabled && settings.sms_enabled;
   const [hours, setHours] = useState<OrderingHours[]>([]);
   const [configLoaded, setConfigLoaded] = useState(false);
   /** Tags the order with the event running when it was placed, for the dashboard's event reports. */
@@ -256,7 +260,7 @@ function CheckoutForm() {
     // Same rule as the name: a bad number is caught before money moves, and the error is
     // shown at the button as well as at the box.
     // A number in the box is the request for a text; blank means no text.
-    const wantsText = smsEnabled && wantsReadyText(textPhone);
+    const wantsText = showTextBox && wantsReadyText(textPhone);
     if (wantsText) {
       const problem = phoneError(textPhone);
       if (problem) {
@@ -622,7 +626,7 @@ function CheckoutForm() {
             </p>
           </Card>
 
-          {smsEnabled && (
+          {showTextBox && (
             <Card>
               <ReadyTextOptIn
                 phone={textPhone}

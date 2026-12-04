@@ -109,6 +109,8 @@ function TabletInner() {
 
   // Shop settings (donation label / on-off)
   const [settings, setSettings] = useState<ShopSettings>(DEFAULT_SETTINGS);
+  /** The text box needs both: Telnyx set up on the server, and the admin switch on. */
+  const showTextBox = smsEnabled && settings.sms_enabled;
 
   // UI state
   const [view, setView] = useState<TabletView>('order');
@@ -227,7 +229,7 @@ function TabletInner() {
       return;
     }
     setNameError('');
-    if (smsEnabled && wantsReadyText(textPhone)) {
+    if (showTextBox && wantsReadyText(textPhone)) {
       const problem = phoneError(textPhone);
       if (problem) {
         setTextPhoneError(problem);
@@ -316,7 +318,7 @@ function TabletInner() {
         }
 
         // "Text me when it's ready" — best-effort; a failure costs a text, never the order.
-        const textTo = smsEnabled && wantsReadyText(textPhone) ? normalizeUsPhone(textPhone) : null;
+        const textTo = showTextBox && wantsReadyText(textPhone) ? normalizeUsPhone(textPhone) : null;
         if (textTo) {
           const smsError = await subscribeToReadyText(order.id, textTo);
           if (smsError) console.warn('Ready text not set up:', smsError);
@@ -696,7 +698,7 @@ function TabletInner() {
               {nameError && <p className="mt-2 text-sm font-body text-danger">{nameError}</p>}
             </div>
 
-            {smsEnabled && (
+            {showTextBox && (
               <div className="bg-surface rounded-2xl p-5 shadow-sm">
                 <ReadyTextOptIn
                   large

@@ -75,6 +75,11 @@ export interface ShopSettings {
   donation_presets: string;
   /** When false, the coupon box is hidden from checkout and the tablet. */
   coupons_enabled: boolean;
+  /**
+   * When false, the "Text me when it's ready" box is hidden from checkout and the tablet.
+   * Only matters once Telnyx is configured — with no keys the box never shows anyway.
+   */
+  sms_enabled: boolean;
   ordering_override: OrderingOverride;
   closed_message: string;
   /**

@@ -28,4 +28,8 @@ create index if not exists idx_order_sms_status on order_sms(status);
 alter table order_sms enable row level security;
 -- Deliberately no "create policy" here. No policy = no access for the anon key.
 
+-- The on/off switch at /admin/settings -> Text when ready. On by default, so running this
+-- changes nothing until somebody unticks it.
+alter table shop_settings add column if not exists sms_enabled boolean not null default true;
+
 NOTIFY pgrst, 'reload schema';

@@ -44,6 +44,7 @@ function missingColumnName(error: { code?: string; message?: string } | null): s
 /** Which migration adds each optional column, so the page can name the file to run. */
 const COLUMN_MIGRATIONS: Record<string, string> = {
   coupons_enabled: 'supabase-v2-features.sql',
+  sms_enabled: 'supabase-sms-notifications.sql',
   donations_enabled: 'supabase-v2-features.sql',
   donation_label: 'supabase-v2-features.sql',
   donation_presets: 'supabase-v2-features.sql',
@@ -130,6 +131,7 @@ export default function AdminSettingsPage() {
       donation_label: settings.donation_label.trim() || 'Donation',
       donation_presets: settings.donation_presets.trim(),
       coupons_enabled: settings.coupons_enabled,
+      sms_enabled: settings.sms_enabled,
       ordering_override: settings.ordering_override,
       closed_message: settings.closed_message.trim(),
     };
@@ -490,6 +492,34 @@ export default function AdminSettingsPage() {
               {settings.coupons_enabled
                 ? 'The code box shows at checkout and on the tablet.'
                 : 'The code box is hidden while ordering is open. When you’re closed it still appears, so codes that open ordering keep working. To stop one code, disable it at Codes.'}
+            </p>
+          </div>
+        </label>
+      </Card>
+
+      {/* Text when ready */}
+      <Card className="mb-6">
+        <h2 className="mb-1 font-heading font-bold text-text-dark">Text when ready</h2>
+        <p className="mb-4 font-body text-sm text-text-light">
+          The optional &ldquo;📱 Text me when it&apos;s ready&rdquo; box at checkout. Turn it off on
+          mornings you don&apos;t want to offer texts — the barista calls names as usual.
+        </p>
+
+        <label className="flex cursor-pointer items-center gap-3 rounded-xl border-2 border-gray-100 p-3 transition-colors hover:border-gray-200">
+          <input
+            type="checkbox"
+            checked={settings.sms_enabled}
+            onChange={(e) => setSettings({ ...settings, sms_enabled: e.target.checked })}
+            className="h-5 w-5 accent-primary"
+          />
+          <div>
+            <span className="font-accent text-sm font-semibold text-text-dark">
+              Offer &ldquo;Text me when it&apos;s ready&rdquo;
+            </span>
+            <p className="font-body text-xs text-text-light">
+              {settings.sms_enabled
+                ? 'The phone number box shows at checkout and on the tablet.'
+                : 'The phone number box is hidden at checkout and on the tablet. Anyone who already asked for a text still gets one when their order is marked Ready.'}
             </p>
           </div>
         </label>

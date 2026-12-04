@@ -216,7 +216,7 @@ configured) but numbers don't save and nobody is texted — the console says whi
 | `/admin/print-setup` | Non-technical, step-by-step guide to installing the printer software on the shop PC; downloads the agent bundle |
 | `/admin/specialty` | **Drink of the Day** — the seasonal special at the top of the customer menu: big card or one line, with its build and an end date |
 | `/admin/theme` | **Look & Colours** — 17 colour schemes (light, dark and seasonal), any individual colour, and the six things that aren't colours: corners, shadows, text size, roominess, page background, fonts. Plus **Surprise me** and a shareable look code. Previews on the page itself; saves to every screen at once |
-| `/admin/settings` | Service banner text, weekly ordering hours, force open/closed, **lock everything**, donation on/off, coupon box on/off, **spam-order limit** |
+| `/admin/settings` | Service banner text, weekly ordering hours, force open/closed, **lock everything**, donation on/off, coupon box on/off, text-when-ready box on/off, **spam-order limit** |
 
 ---
 
@@ -591,6 +591,9 @@ barista Making→Ready ─────────────────▶ PO
   SMS to UCS-2 and can double its cost. `npm run test:sms` checks it stays one segment.
 - US/Canada numbers only (`normalizeUsPhone()`).
 - Write-in orders (`CustomOrderBox`) don't offer the box yet.
+- **It can be switched off** at `/admin/settings` → *Text when ready* (`shop_settings.sms_enabled`,
+  added by `supabase-sms-notifications.sql`). Off hides the box on `/checkout` and `/tablet`;
+  orders that already asked still get their text on Mark Ready.
 
 ## Order Workflow
 
