@@ -7,6 +7,7 @@ import Input from '@/components/ui/Input';
 import Card from '@/components/ui/Card';
 import Modal from '@/components/ui/Modal';
 import Badge from '@/components/ui/Badge';
+import { explainAdminWriteError, NOTHING_SAVED, parseAdminPrice } from '@/lib/admin-errors';
 import type { ModifierGroup, Modifier } from '@/types';
 
 type GroupWithMods = ModifierGroup & { modifiers: Modifier[] };
@@ -24,7 +25,13 @@ export default function AdminModifiersPage() {
   const [groups, setGroups] = useState<GroupWithMods[]>([]);
   const [loading, setLoading] = useState(true);
   const [editGroup, setEditGroup] = useState<Partial<ModifierGroup> | null>(null);
-  const [editMod, setEditMod] = useState<(Partial<Modifier> & { _groupId?: string }) | null>(null);
+  /**
+   * `_priceText` is what is in the price box, as typed. `price_adjustment` only ever
+   * holds the last value that parsed as a price, so clearing the box can't save NaN.
+   */
+  const [editMod, setEditMod] = useState<(Partial<Modifier> & { _groupId?: string; _priceText?: string }) | null>(null);
+  const [groupError, setGroupError] = useState('');
+  const [modError, setModError] = useState('');
   const [saving, setSaving] = useState(false);
 
   async function fetchData() {
@@ -44,40 +51,55 @@ export default function AdminModifiersPage() {
   async function saveGroup() {
     if (!editGroup) return;
     setSaving(true);
+    setGroupError('');
+    let error: unknown = null;
     if (editGroup.id) {
-      await supabase.from('modifier_groups').update({
+      // `.select('id')`: an update row-level security ignores comes back with no error
+      // and no rows, and must not close the box as if it had saved.
+      const res = await supabase.from('modifier_groups').update({
         name: editGroup.name, is_required: editGroup.is_required,
         allow_multiple: editGroup.allow_multiple, display_order: editGroup.display_order,
-      }).eq('id', editGroup.id);
+      }).eq('id', editGroup.id).select('id');
+      error = res.error ?? (res.data && res.data.length === 0 ? NOTHING_SAVED : null);
     } else {
-      await supabase.from('modifier_groups').insert({
+      const res = await supabase.from('modifier_groups').insert({
         name: editGroup.name, is_required: editGroup.is_required || false,
         allow_multiple: editGroup.allow_multiple || false, display_order: groups.length,
       });
+      error = res.error;
     }
-    setSaving(false); setEditGroup(null); fetchData();
+    setSaving(false);
+    if (error) { setGroupError(explainAdminWriteError(error)); return; }
+    setEditGroup(null); fetchData();
   }
 
   async function saveMod() {
     if (!editMod) return;
     setSaving(true);
+    setModError('');
     const groupId = editMod.group_id || editMod._groupId;
+    const price = Math.round((Number(editMod.price_adjustment) || 0) * 100) / 100;
+    let error: unknown = null;
     if (editMod.id) {
-      await supabase.from('modifiers').update({
-        name: editMod.name, price_adjustment: editMod.price_adjustment,
+      const res = await supabase.from('modifiers').update({
+        name: editMod.name, price_adjustment: price,
         is_default: editMod.is_default, is_available: editMod.is_available,
-      }).eq('id', editMod.id);
+      }).eq('id', editMod.id).select('id');
+      error = res.error ?? (res.data && res.data.length === 0 ? NOTHING_SAVED : null);
     } else {
       const group = groups.find((g) => g.id === groupId);
       const nextOrder = group ? group.modifiers.length : 0;
-      await supabase.from('modifiers').insert({
+      const res = await supabase.from('modifiers').insert({
         group_id: groupId, name: editMod.name,
-        price_adjustment: editMod.price_adjustment || 0,
+        price_adjustment: price,
         is_default: editMod.is_default || false, is_available: editMod.is_available ?? true,
         display_order: nextOrder,
       });
+      error = res.error;
     }
-    setSaving(false); setEditMod(null); fetchData();
+    setSaving(false);
+    if (error) { setModError(explainAdminWriteError(error)); return; }
+    setEditMod(null); fetchData();
   }
 
   async function toggleModAvailable(mod: Modifier) {
@@ -86,7 +108,7 @@ export default function AdminModifiersPage() {
       .update({ is_available: !mod.is_available })
       .eq('id', mod.id);
     if (error) {
-      alert(`Could not update availability: ${error.message}`);
+      alert(`Could not update availability: ${explainAdminWriteError(error)}`);
       return;
     }
     fetchData();
@@ -119,7 +141,7 @@ export default function AdminModifiersPage() {
       ),
     );
     const failed = results.find((r) => r.error);
-    if (failed?.error) alert(`Could not save the new order: ${failed.error.message}`);
+    if (failed?.error) alert(`Could not save the new order: ${explainAdminWriteError(failed.error)}`);
     fetchData();
   }
 
@@ -144,7 +166,7 @@ export default function AdminModifiersPage() {
             The ▲/▼ order here is the order customers see when they customize a drink.
           </p>
         </div>
-        <Button size="sm" onClick={() => setEditGroup({ name: '', is_required: false, allow_multiple: false, display_order: groups.length })}>
+        <Button size="sm" onClick={() => { setGroupError(''); setEditGroup({ name: '', is_required: false, allow_multiple: false, display_order: groups.length }); }}>
           + Group
         </Button>
       </div>
@@ -181,13 +203,13 @@ export default function AdminModifiersPage() {
                 </div>
                 <div className="flex gap-2">
                   <button
-                    onClick={() => setEditMod({ _groupId: group.id, name: '', price_adjustment: 0, is_default: false, is_available: true })}
+                    onClick={() => { setModError(''); setEditMod({ _groupId: group.id, name: '', price_adjustment: 0, is_default: false, is_available: true }); }}
                     className="text-sm text-primary hover:underline cursor-pointer px-2 py-1"
                   >
                     + Option
                   </button>
                   <button
-                    onClick={() => setEditGroup(group)}
+                    onClick={() => { setGroupError(''); setEditGroup(group); }}
                     className="text-sm text-text-light hover:underline cursor-pointer px-2 py-1"
                   >
                     Edit
@@ -237,7 +259,7 @@ export default function AdminModifiersPage() {
                       >
                         {mod.is_available ? 'Hide' : 'Show'}
                       </button>
-                      <button onClick={() => setEditMod(mod)} className="text-xs text-primary hover:underline cursor-pointer px-1.5 py-1">Edit</button>
+                      <button onClick={() => { setModError(''); setEditMod(mod); }} className="text-xs text-primary hover:underline cursor-pointer px-1.5 py-1">Edit</button>
                     </div>
                   </div>
                 ))}
@@ -269,6 +291,7 @@ export default function AdminModifiersPage() {
               <Button variant="ghost" onClick={() => setEditGroup(null)}>Cancel</Button>
               <Button onClick={saveGroup} disabled={saving || !editGroup.name}>{saving ? 'Saving...' : 'Save'}</Button>
             </div>
+            {groupError && <p className="text-sm text-danger">{groupError}</p>}
           </div>
         )}
       </Modal>
@@ -278,7 +301,23 @@ export default function AdminModifiersPage() {
         {editMod && (
           <div className="space-y-4">
             <Input label="Name" value={editMod.name || ''} onChange={(e) => setEditMod({ ...editMod, name: e.target.value })} />
-            <Input label="Price Adjustment ($)" type="number" step="0.01" min="0" value={editMod.price_adjustment || 0} onChange={(e) => setEditMod({ ...editMod, price_adjustment: parseFloat(e.target.value) })} />
+            <Input
+              label="Price Adjustment ($)"
+              type="number"
+              step="0.01"
+              min="0"
+              value={editMod._priceText ?? String(editMod.price_adjustment ?? 0)}
+              onChange={(e) => {
+                const text = e.target.value;
+                const parsed = parseAdminPrice(text);
+                setEditMod({ ...editMod, _priceText: text, ...(parsed === null ? {} : { price_adjustment: parsed }) });
+              }}
+              error={
+                editMod._priceText !== undefined && parseAdminPrice(editMod._priceText) === null
+                  ? `Not a price — saving keeps $${(Number(editMod.price_adjustment) || 0).toFixed(2)}`
+                  : undefined
+              }
+            />
             <div className="flex gap-4 flex-wrap">
               <label className="flex items-center gap-2 cursor-pointer">
                 <input type="checkbox" checked={editMod.is_default || false} onChange={(e) => setEditMod({ ...editMod, is_default: e.target.checked })} className="accent-primary w-4 h-4" />
@@ -293,6 +332,7 @@ export default function AdminModifiersPage() {
               <Button variant="ghost" onClick={() => setEditMod(null)}>Cancel</Button>
               <Button onClick={saveMod} disabled={saving || !editMod.name}>{saving ? 'Saving...' : 'Save'}</Button>
             </div>
+            {modError && <p className="text-sm text-danger">{modError}</p>}
           </div>
         )}
       </Modal>

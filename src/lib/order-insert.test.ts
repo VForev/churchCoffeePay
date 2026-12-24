@@ -1,7 +1,7 @@
 /**
  * Run with:  npx tsx src/lib/order-insert.test.ts
  *
- * Only the error parsing is covered here — insertOrderRow() itself needs a database.
+ * Only the error parsing lives here now — orders are inserted by the server (place_order).
  * What matters is that missingColumnName() recognises "that column isn't here" in every
  * spelling PostgREST and Postgres use, and recognises NOTHING else: a real write failure
  * that got mistaken for a missing column would be silently dropped from the row, and on

@@ -16,9 +16,11 @@
     "test:submit-lock": "tsx src/lib/submit-lock.test.ts",
     "test:theme": "tsx src/lib/theme.test.ts",
     "test:priority": "tsx src/lib/priority.test.ts",
-    "test": "npm run test:profanity && npm run test:order-insert && npm run test:submit-lock && npm run test:theme && npm run test:priority && npm run test:pricing && npm run test:sms",
+    "test": "npm run test:profanity && npm run test:order-insert && npm run test:submit-lock && npm run test:theme && npm run test:priority && npm run test:pricing && npm run test:sms && npm run test:analytics && npm run test:server",
     "test:pricing": "tsx src/lib/pricing.test.ts",
-    "test:sms": "tsx src/lib/sms.test.ts"
+    "test:sms": "tsx src/lib/sms.test.ts",
+    "test:analytics": "tsx src/lib/analytics.test.ts",
+    "test:server": "tsx src/lib/server/server-pure.test.ts"
   },
   "dependencies": {
     "@stripe/react-stripe-js": "^6.1.0",

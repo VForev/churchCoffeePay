@@ -352,16 +352,38 @@ export interface CartItem {
   quantity: number;
   selected_modifiers: Modifier[];
   special_instructions: string;
-  item_total: number; // base_price + modifier adjustments * quantity
+  /**
+   * What ONE of this drink costs, in integer cents, under the running event — from
+   * `unitPrice()` in src/lib/pricing.ts. Always set by src/lib/cart-store.ts, which
+   * re-prices every line whenever the event changes. Optional only so a screen that
+   * builds its own cart lines (the tablet) isn't forced to carry it.
+   */
+  unit_cents?: number;
+  /**
+   * unit price × quantity, in DOLLARS, for display only. Derived from cents
+   * (`fromCents(unit_cents * quantity)`) so it is always a whole number of cents —
+   * never `item_total / quantity` arithmetic on a float.
+   */
+  item_total: number;
 }
 
+/**
+ * The customer's cart (src/lib/cart-store.ts). The `_cents` fields are the truth; the
+ * dollar fields are the same numbers divided by 100, kept for display. /checkout sends
+ * `total_cents` to the server as `expected_total_cents`, and the server refuses to
+ * charge if its own total differs — so it must be exact, which a float total isn't.
+ */
 export interface CartState {
   items: CartItem[];
   subtotal: number;
   discount_amount: number;
-  /** Saved to the order's `tip_amount` column. */
+  /** A phone's donation goes to Pushpay, never through Stripe — always 0 on /checkout. */
   donation_amount: number;
   total: number;
+  subtotal_cents: number;
+  discount_cents: number;
+  donation_cents: number;
+  total_cents: number;
   coupon: Coupon | null;
   customer_name: string;
 }

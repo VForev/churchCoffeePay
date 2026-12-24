@@ -12,6 +12,8 @@ export const metadata: Metadata = {
  * before they'll approve the sending number. This page is that link — give its full URL
  * (https://<your-domain>/text-messages) in the toll-free verification or 10DLC campaign
  * form. If anything here stops being true, change the code or change the page.
+ *
+ * The "within a day" promise is kept by wipeOldNumbers() in src/lib/server/sms.ts.
  */
 export default function TextMessageTermsPage() {
   return (
@@ -60,7 +62,7 @@ export default function TextMessageTermsPage() {
           <p>
             We use your number only to send that one text. It is stored separately from the
             order, is not visible on the public order board, and is deleted as soon as the text
-            has been sent. We never sell, rent or share mobile numbers or text-message opt-in
+            has been sent &mdash; and within a day in every case, even if the text never went. We never sell, rent or share mobile numbers or text-message opt-in
             consent with anyone for their marketing purposes.
           </p>
         </section>

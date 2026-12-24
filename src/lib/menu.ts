@@ -1,6 +1,7 @@
 'use client';
 
 import { supabase } from './supabase';
+import { buildItemGroups } from './selection';
 import type { ModifierGroup, Modifier, ItemModifierOverride } from '@/types';
 
 /**
@@ -12,6 +13,13 @@ import type { ModifierGroup, Modifier, ItemModifierOverride } from '@/types';
  *
  * Sold-out options are kept so the UI can grey them out and say why — the
  * customer should see that we're out of oat milk, not just wonder where it went.
+ *
+ * The rules themselves live in `buildItemGroups()` (src/lib/selection.ts), which the
+ * server runs on the same rows before it charges a card. This function only fetches:
+ * if the sheet and the server applied two copies of "which options does this drink
+ * offer", a drink the sheet allowed could be refused at payment, or the other way round.
+ * Groups appear in the order set at /admin/modifiers — one list, every drink (the link
+ * table's own display_order is ignored; nothing sets it meaningfully).
  */
 export async function fetchItemModifierGroups(menuItemId: string): Promise<ModifierGroup[]> {
   const { data: links } = await supabase
@@ -21,7 +29,7 @@ export async function fetchItemModifierGroups(menuItemId: string): Promise<Modif
 
   if (!links || links.length === 0) return [];
 
-  const groupIds = links.map((l) => l.modifier_group_id);
+  const groupIds = links.map((l) => l.modifier_group_id as string);
 
   const [groupsRes, modsRes, overridesRes] = await Promise.all([
     supabase.from('modifier_groups').select('*').in('id', groupIds),
@@ -39,30 +47,13 @@ export async function fetchItemModifierGroups(menuItemId: string): Promise<Modif
 
   if (!groupsRes.data) return [];
 
-  const overrides = (overridesRes.data ?? []) as ItemModifierOverride[];
-  const hidden = new Set(overrides.filter((o) => o.is_hidden).map((o) => o.modifier_id));
-  const locked = new Set(overrides.filter((o) => o.is_locked).map((o) => o.modifier_id));
-
-  const mods = ((modsRes.data ?? []) as Modifier[])
-    .filter((m) => !hidden.has(m.id))
-    .map((m) => ({ ...m, is_locked: locked.has(m.id) }));
-
-  return (groupsRes.data as ModifierGroup[])
-    .map((g) => ({
-      ...g,
-      modifiers: mods
-        .filter((m) => m.group_id === g.id)
-        .sort((a, b) => (a.display_order ?? 0) - (b.display_order ?? 0) || a.name.localeCompare(b.name)),
-    }))
-    // A group whose options are all hidden on this drink shouldn't render at all.
-    .filter((g) => (g.modifiers?.length ?? 0) > 0)
-    // Groups appear in the order set at /admin/modifiers — one list, every drink.
-    // (The link table has its own display_order, but nothing sets it meaningfully,
-    // so ordering by it silently ignored the admin's ▲/▼ buttons.)
-    .sort(
-      (a, b) =>
-        (a.display_order ?? 0) - (b.display_order ?? 0) || a.name.localeCompare(b.name),
-    );
+  return buildItemGroups(
+    menuItemId,
+    groupIds,
+    groupsRes.data as ModifierGroup[],
+    (modsRes.data ?? []) as Modifier[],
+    (overridesRes.data ?? []) as ItemModifierOverride[],
+  );
 }
 
 /** Options the customer can actually pick right now — not sold out, not locked. */

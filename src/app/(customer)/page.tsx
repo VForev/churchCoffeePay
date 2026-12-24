@@ -12,6 +12,8 @@ import {
   type AccessUnlock,
 } from '@/lib/access-code';
 import { fetchItemModifierGroups } from '@/lib/menu';
+import { fetchEventPricing, subscribeEventPricing } from '@/lib/event-pricing';
+import { formatCents, isEverythingFree, type EventPricing } from '@/lib/pricing';
 import CategoryTabs from '@/components/menu/CategoryTabs';
 import MenuCard from '@/components/menu/MenuCard';
 import ModifierSelector from '@/components/menu/ModifierSelector';
@@ -29,7 +31,6 @@ import type {
   MenuItem,
   ModifierGroup,
   Modifier,
-  Event,
   ShopSettings,
   OrderingHours,
 } from '@/types';
@@ -51,7 +52,13 @@ export default function MenuPage() {
   const [specialty, setSpecialty] = useState<SpecialtySettings>(DEFAULT_SPECIALTY);
   /** Every modifier, only so the special can name its own add-ins and see them sold out. */
   const [allModifiers, setAllModifiers] = useState<Modifier[]>([]);
-  const [activeEvent, setActiveEvent] = useState<Event | null>(null);
+  /**
+   * The running event's prices — or null, which is menu prices. Loaded from
+   * src/lib/event-pricing.ts and kept live, and handed to the cart (setPricing) so a
+   * cart filled before an event switched on or off is re-priced on the spot. The server
+   * prices the order again before charging; this is what makes the two agree.
+   */
+  const [eventPricing, setEventPricing] = useState<EventPricing | null>(() => cartStore.getPricing());
   const [loading, setLoading] = useState(true);
   const [queueWait, setQueueWait] = useState<number | null>(null);
 
@@ -99,10 +106,9 @@ export default function MenuPage() {
   }, []);
 
   const fetchMenu = useCallback(async () => {
-    const [catRes, itemRes, eventRes, config, special, modRes] = await Promise.all([
+    const [catRes, itemRes, config, special, modRes] = await Promise.all([
       supabase.from('categories').select('*').eq('is_active', true).order('display_order'),
       supabase.from('menu_items').select('*').eq('is_available', true).order('display_order'),
-      supabase.from('events').select('*').eq('is_active', true).limit(1).maybeSingle(),
       fetchShopConfig(),
       fetchSpecialty(),
       supabase.from('modifiers').select('*'),
@@ -114,8 +120,11 @@ export default function MenuPage() {
     }
     if (itemRes.data) setMenuItems(itemRes.data);
     if (modRes.data) setAllModifiers(modRes.data as Modifier[]);
+    // An admin changing a price reaches a cart that's already full, not just the cards.
+    if (itemRes.data && modRes.data) {
+      cartStore.refreshCatalog(itemRes.data as MenuItem[], modRes.data as Modifier[]);
+    }
     setSpecialty(special);
-    setActiveEvent((eventRes.data as Event) ?? null);
     setSettings(config.settings);
     setHours(config.hours);
     // Forget the code for good, not just for this page: the unlock lives in module memory
@@ -124,9 +133,21 @@ export default function MenuPage() {
     setLoading(false);
   }, []);
 
+  const loadEventPricing = useCallback(async () => {
+    const pricing = await fetchEventPricing();
+    cartStore.setPricing(pricing);
+    setEventPricing(pricing);
+  }, []);
+
   useEffect(() => {
     fetchMenu();
     fetchQueueWait();
+    loadEventPricing();
+
+    // Switching an event on or off at /admin/events re-prices every open menu (and the
+    // cart under it) within a second. Its own channel name: two subscriptions sharing a
+    // name on one client is how one of them silently stops receiving.
+    const stopEventPricing = subscribeEventPricing(loadEventPricing, 'customer-menu-event-pricing');
 
     // A barista marking something sold out, or an admin flipping the shop
     // open/closed, should reach every phone with the menu open.
@@ -145,9 +166,10 @@ export default function MenuPage() {
 
     return () => {
       supabase.removeChannel(channel);
+      stopEventPricing();
       clearInterval(ticker);
     };
-  }, [fetchMenu, fetchQueueWait]);
+  }, [fetchMenu, fetchQueueWait, loadEventPricing]);
 
   // Load the selected drink's options, with its per-drink hide/lock rules applied.
   useEffect(() => {
@@ -167,7 +189,7 @@ export default function MenuPage() {
   }, [selectedItem]);
 
   const filteredItems = menuItems.filter((item) => item.category_id === activeCategory);
-  const isEventFree = activeEvent?.is_all_free || false;
+  const eventLine = describeEvent(eventPricing);
 
   // Recomputed from the same menu everyone else on this page is reading, so a barista
   // 86-ing the syrup flips the card to "sold out" with no extra round trip.
@@ -201,7 +223,8 @@ export default function MenuPage() {
 
   function handleAddToCart(modifiers: Modifier[], instructions: string) {
     if (!selectedItem) return;
-    cartStore.addItem(selectedItem, modifiers, instructions, isEventFree);
+    // Priced by the cart itself, under the event it already holds — see setPricing.
+    cartStore.addItem(selectedItem, modifiers, instructions);
     setSelectedItem(null);
     setPreselectIds(undefined);
   }
@@ -262,12 +285,9 @@ export default function MenuPage() {
       <div className="mx-auto max-w-5xl px-4 pt-5">
         <ShopBanner settings={settings} status={status} />
 
-        {activeEvent && (
+        {eventLine && (
           <div className="mt-3 rounded-2xl border border-warm/20 bg-warm/5 px-4 py-3">
-            <p className="font-accent text-sm font-semibold text-warm">
-              {activeEvent.name}
-              {isEventFree && ' — everything is free today!'}
-            </p>
+            <p className="font-accent text-sm font-semibold text-warm">{eventLine}</p>
           </div>
         )}
 
@@ -330,7 +350,7 @@ export default function MenuPage() {
               <MenuCard
                 key={item.id}
                 item={item}
-                eventFree={isEventFree}
+                eventPricing={eventPricing}
                 orderingClosed={!canOrderItem(item)}
                 onClick={() => openDrink(item)}
               />
@@ -349,12 +369,12 @@ export default function MenuPage() {
           >
             {codeAtCheckout
               ? 'Continue — Enter Your Code'
-              : cart.total === 0
+              : cart.total_cents === 0
                 ? 'Place Your Order'
                 : 'Pay & Place Your Order'}{' '}
             ({cart.itemCount})
-            {cart.total > 0 && !codeAtCheckout && (
-              <span className="text-sm opacity-75">${cart.total.toFixed(2)}</span>
+            {cart.total_cents > 0 && !codeAtCheckout && (
+              <span className="text-sm opacity-75">{formatCents(cart.total_cents)}</span>
             )}
           </button>
         </div>
@@ -369,11 +389,30 @@ export default function MenuPage() {
           }}
           item={selectedItem}
           modifierGroups={modifierGroups}
-          eventFree={isEventFree}
+          eventPricing={eventPricing}
           preselectIds={preselectIds}
           onAddToCart={handleAddToCart}
         />
       )}
     </div>
   );
+}
+
+/**
+ * One small line under the banner saying what the running event does to prices —
+ * "Youth Night — everything is free today!", "Youth Night — 50% off every drink".
+ * Kept to one line on purpose: the top of this menu is already contested (the service
+ * banner, the drink of the day), and the cards themselves show the real prices.
+ */
+function describeEvent(event: EventPricing | null): string | null {
+  if (!event) return null;
+  if (isEverythingFree(event)) return `${event.name} — everything is free today!`;
+  switch (event.mode) {
+    case 'sale':
+      return event.salePercent > 0 ? `${event.name} — ${event.salePercent}% off every drink` : event.name;
+    case 'custom':
+      return `${event.name} prices today`;
+    default:
+      return event.name;
+  }
 }

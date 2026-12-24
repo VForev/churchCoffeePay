@@ -1,3 +1,6 @@
+import 'server-only';
+import { maskPhone, redactPhones } from './sms';
+
 /**
  * Server-only: sends one SMS through Telnyx's REST API.
  *
@@ -8,11 +11,18 @@
  *   TELNYX_API_KEY               — Portal → Auth / API Keys (starts with KEY…)
  *   TELNYX_FROM_NUMBER           — your Telnyx number in E.164, e.g. +18885551234
  *   TELNYX_MESSAGING_PROFILE_ID  — optional; the profile the number is assigned to
+ *   SMS_ENABLED                  — must be exactly "true", or nothing is ever sent
  *
- * Import this ONLY from files under src/app/api. The key has no NEXT_PUBLIC_ prefix, so a
- * client component importing it would just see it missing — but keep it server-side anyway.
+ * Import this only from server code (src/lib/server/sms.ts and the /api/sms routes). The
+ * `server-only` import above makes a client component that imports it fail the build,
+ * rather than quietly shipping a module that reads secrets into the browser bundle.
+ *
+ * Phone numbers never reach a log or an error string in full: Telnyx quotes the number
+ * back in some of its errors, so every error that leaves this file goes through
+ * `redactPhones()`.
  */
 
+/** Are the Telnyx keys present? Says nothing about whether texting is switched ON. */
 export function telnyxConfigured(): boolean {
   return Boolean(process.env.TELNYX_API_KEY && process.env.TELNYX_FROM_NUMBER);
 }
@@ -23,6 +33,10 @@ export async function sendTelnyxSms(to: string, text: string): Promise<TelnyxSen
   const apiKey = process.env.TELNYX_API_KEY;
   const from = process.env.TELNYX_FROM_NUMBER;
   if (!apiKey || !from) return { ok: false, error: 'Texting is not set up (TELNYX_API_KEY / TELNYX_FROM_NUMBER).' };
+  // Belt and braces: every caller already checks smsLive(), but this is the one function
+  // that spends money, so it refuses on its own too. Keys sitting in Netlify before the
+  // carrier registration is approved must not be able to send anything.
+  if (process.env.SMS_ENABLED !== 'true') return { ok: false, error: 'Texting is switched off (SMS_ENABLED).' };
 
   const payload: Record<string, string> = { from, to, text };
   if (process.env.TELNYX_MESSAGING_PROFILE_ID) {
@@ -47,10 +61,15 @@ export async function sendTelnyxSms(to: string, text: string): Promise<TelnyxSen
     if (!res.ok) {
       const first = body?.errors?.[0];
       const detail = first?.detail || first?.title || `HTTP ${res.status}`;
-      return { ok: false, error: `Telnyx: ${detail}` };
+      return { ok: false, error: redactPhones(`Telnyx: ${detail}`) };
     }
     return { ok: true, id: body?.data?.id ?? null };
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? `Telnyx: ${err.message}` : 'Telnyx request failed' };
+    // An AbortSignal timeout lands here as "The operation was aborted due to timeout".
+    console.error(`[sms] Telnyx request to ${maskPhone(to)} failed`);
+    return {
+      ok: false,
+      error: err instanceof Error ? redactPhones(`Telnyx: ${err.message}`) : 'Telnyx request failed',
+    };
   }
 }

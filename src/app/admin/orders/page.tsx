@@ -1,12 +1,23 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { supabase } from '@/lib/supabase';
 import Card from '@/components/ui/Card';
 import Button from '@/components/ui/Button';
 import Modal from '@/components/ui/Modal';
 import { OrderStatusBadge, PaymentBadge } from '@/components/ui/Badge';
 import { hasIssue, issueSaveError, formatIssueTime } from '@/lib/order-issues';
+import {
+  PAYMENT_KIND_SHORT,
+  cardBrandLabel,
+  countable,
+  formatMoney,
+  isFreeKind,
+  paymentKind,
+  paymentMethodLabel,
+  stripeDashboardUrl,
+  summarizeMoney,
+} from '@/lib/analytics';
 import type { Order, OrderItem, OrderItemModifier, Modifier, OrderStatus } from '@/types';
 
 interface FullOrder extends Order {
@@ -14,7 +25,38 @@ interface FullOrder extends Order {
     menu_item: { name: string };
     order_item_modifiers: (OrderItemModifier & { modifier: Modifier })[];
   })[];
+  /** The code on the order — admin-only to read, so null if the embed was refused. */
+  coupon?: { code: string } | null;
 }
+
+/**
+ * Orders come in pages, newest first, with a "Load more" at the bottom. This used to be
+ * a hard `.limit(200)`, which meant order 201 simply didn't exist on this page — and the
+ * tiles summed the first 200 as if they were everything.
+ *
+ * Pages are fetched by time ("older than the last one I have"), not by row offset. An
+ * offset shifts under you: a new order arriving pushes everything down by one, and an
+ * order deleted here pulls everything up by one, which silently skips a row on the
+ * next page. Asking for `created_at <= the oldest loaded` and dropping the ids already
+ * on screen can repeat a row but can never skip one.
+ */
+const PAGE = 100;
+
+const ORDER_SELECT = `
+  *,
+  order_items (
+    *,
+    menu_item:menu_items (name),
+    order_item_modifiers (
+      *,
+      modifier:modifiers (*)
+    )
+  )`;
+
+/** Is this Stripe key a test key? Decides whether "View in Stripe" opens the test dashboard. */
+const STRIPE_KEY = process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY ?? '';
+
+type PaymentFilter = 'all' | 'paid' | 'free' | 'refunded' | 'unpaid';
 
 const STATUS_FILTERS: { label: string; value: OrderStatus | 'all' }[] = [
   { label: 'All', value: 'all' },
@@ -30,7 +72,16 @@ export default function AdminOrdersPage() {
   const [loading, setLoading] = useState(true);
   const [dateFilter, setDateFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<OrderStatus | 'all'>('all');
-  const [paymentFilter, setPaymentFilter] = useState<'all' | 'free' | 'paid'>('all');
+  const [paymentFilter, setPaymentFilter] = useState<PaymentFilter>('all');
+  /** True while the last page came back full — there may be older orders to load. */
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  /** A failed fetch must never look like "No orders found". */
+  const [loadError, setLoadError] = useState<string | null>(null);
+  /** Only the newest fetch may write: a slow one for the old date filter can't land last. */
+  const fetchSeq = useRef(0);
+  /** Coupons are admin-only to read; if the embed is refused once, stop asking for it. */
+  const couponEmbedOk = useRef(true);
   /** Only orders a barista flagged as having gone wrong — see src/lib/order-issues.ts. */
   const [issuesOnly, setIssuesOnly] = useState(false);
   const [search, setSearch] = useState('');
@@ -63,39 +114,116 @@ export default function AdminOrdersPage() {
     setWipeOpen(true);
   }
 
-  async function fetchOrders() {
-    let query = supabase
-      .from('orders')
-      .select(`
-        *,
-        order_items (
-          *,
-          menu_item:menu_items (name),
-          order_item_modifiers (
-            *,
-            modifier:modifiers (*)
-          )
-        )
-      `)
-      .order('created_at', { ascending: false })
-      .limit(200);
+  /**
+   * One page of orders, newest first, at or before `before` (null = from the newest).
+   * The date filter is a LOCAL day: `new Date('2026-12-20')` parses as UTC midnight,
+   * which in Central time is 6pm the evening before — so a Sunday's early orders went
+   * missing from that Sunday and Saturday night's appeared in it.
+   */
+  async function fetchPage(before: string | null, size: number) {
+    const build = (withCoupon: boolean) => {
+      let query = supabase
+        .from('orders')
+        .select(withCoupon ? `${ORDER_SELECT}, coupon:coupons!coupon_id (code)` : ORDER_SELECT)
+        .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
+        .limit(size);
 
-    if (showArchived) {
-      query = query.not('archived_at', 'is', null);
-    } else {
-      query = query.is('archived_at', null);
+      if (showArchived) {
+        query = query.not('archived_at', 'is', null);
+      } else {
+        query = query.is('archived_at', null);
+      }
+
+      if (dateFilter) {
+        const start = new Date(`${dateFilter}T00:00:00`);
+        const end = new Date(start);
+        end.setDate(end.getDate() + 1);
+        query = query.gte('created_at', start.toISOString()).lt('created_at', end.toISOString());
+      }
+
+      if (before) query = query.lte('created_at', before);
+      return query;
+    };
+
+    let res = await build(couponEmbedOk.current);
+    if (res.error && couponEmbedOk.current) {
+      // The code name is a nicety; the order list is not. Retry without the embed.
+      const retry = await build(false);
+      if (!retry.error) couponEmbedOk.current = false;
+      res = retry;
+    }
+    return {
+      rows: (res.data ?? []) as unknown as FullOrder[],
+      error: res.error?.message ?? null,
+    };
+  }
+
+  /** Adds `incoming` to `existing`, skipping ids already there (see PAGE above). */
+  function mergeOrders(existing: FullOrder[], incoming: FullOrder[]) {
+    const seen = new Set(existing.map((o) => o.id));
+    return [...existing, ...incoming.filter((o) => !seen.has(o.id))];
+  }
+
+  /**
+   * (Re)loads from the newest order. After an archive, delete or flag change it reloads
+   * at least as many as were on screen, so acting on order 250 doesn't throw the admin
+   * back to the first 100.
+   */
+  async function fetchOrders(keepAtLeast = PAGE) {
+    const mine = ++fetchSeq.current;
+    let rows: FullOrder[] = [];
+    let more = true;
+    let error: string | null = null;
+
+    const target = Math.max(PAGE, keepAtLeast);
+    while (more && rows.length < target) {
+      const before = rows.length ? rows[rows.length - 1].created_at : null;
+      const page = await fetchPage(before, PAGE);
+      if (page.error) {
+        error = page.error;
+        break;
+      }
+      const merged = mergeOrders(rows, page.rows);
+      more = page.rows.length === PAGE && merged.length > rows.length;
+      rows = merged;
     }
 
-    if (dateFilter) {
-      const start = new Date(dateFilter);
-      const end = new Date(dateFilter);
-      end.setDate(end.getDate() + 1);
-      query = query.gte('created_at', start.toISOString()).lt('created_at', end.toISOString());
+    if (mine !== fetchSeq.current) return;
+    setLoadError(error);
+    if (!error) {
+      setOrders(rows);
+      setHasMore(more);
     }
-
-    const { data } = await query;
-    if (data) setOrders(data as unknown as FullOrder[]);
     setLoading(false);
+  }
+
+  /** The next page down. `all` keeps going to the end — the admin's call on a big day. */
+  async function loadMore(all = false) {
+    if (loadingMore || orders.length === 0) return;
+    const mine = ++fetchSeq.current;
+    setLoadingMore(true);
+    let rows = orders;
+    let more = true;
+    let error: string | null = null;
+
+    do {
+      const page = await fetchPage(rows[rows.length - 1].created_at, PAGE);
+      if (page.error) {
+        error = page.error;
+        break;
+      }
+      const merged = mergeOrders(rows, page.rows);
+      more = page.rows.length === PAGE && merged.length > rows.length;
+      rows = merged;
+    } while (all && more);
+
+    if (mine === fetchSeq.current) {
+      setLoadError(error);
+      setOrders(rows);
+      setHasMore(error ? hasMore : more);
+    }
+    setLoadingMore(false);
   }
 
   useEffect(() => { fetchOrders(); }, [dateFilter, showArchived]);
@@ -113,7 +241,7 @@ export default function AdminOrdersPage() {
       return;
     }
     setConfirmModal(null);
-    fetchOrders();
+    fetchOrders(orders.length);
   }
 
   async function restoreOrder(order: FullOrder) {
@@ -129,7 +257,7 @@ export default function AdminOrdersPage() {
       return;
     }
     setConfirmModal(null);
-    fetchOrders();
+    fetchOrders(orders.length);
   }
 
   async function deleteOrder(order: FullOrder) {
@@ -146,7 +274,7 @@ export default function AdminOrdersPage() {
       return;
     }
     setConfirmModal(null);
-    fetchOrders();
+    fetchOrders(orders.length);
   }
 
   /**
@@ -207,20 +335,31 @@ export default function AdminOrdersPage() {
       setActionError(issueSaveError(error));
       return;
     }
-    fetchOrders();
+    fetchOrders(orders.length);
   }
 
   const filtered = orders.filter((o) => {
     if (issuesOnly && !hasIssue(o)) return false;
     if (statusFilter !== 'all' && o.status !== statusFilter) return false;
-    if (paymentFilter === 'free' && o.payment_status !== 'free' && o.total !== 0) return false;
-    if (paymentFilter === 'paid' && (o.payment_status === 'free' || o.total === 0)) return false;
+    // Paid / free / unpaid come from paymentKind() — the same split as the dashboard's
+    // Payments panel. "Refunded" overlaps "Paid" on purpose: a refunded order was paid.
+    if (paymentFilter !== 'all') {
+      const kind = paymentKind(o).kind;
+      if (paymentFilter === 'paid' && kind !== 'paid') return false;
+      if (paymentFilter === 'free' && !isFreeKind(kind)) return false;
+      if (paymentFilter === 'unpaid' && kind !== 'unpaid') return false;
+      if (paymentFilter === 'refunded' && !((o.refunded_amount ?? 0) > 0)) return false;
+    }
     if (search && !o.customer_name.toLowerCase().includes(search.toLowerCase())) return false;
     return true;
   });
 
-  const totalRevenue = filtered.reduce((sum, o) => sum + o.total, 0);
-  const totalDonations = filtered.reduce((sum, o) => sum + o.tip_amount, 0);
+  // The same definitions as the dashboard, from the same function: Sales is the drinks
+  // after codes (no donations), Collected is card payments less refunds, and cancelled
+  // orders count toward neither — they're listed here, but they were never made or paid.
+  const money = summarizeMoney(countable(filtered));
+  const cancelledInView = filtered.length - countable(filtered).length;
+  const unpaidCount = orders.filter((o) => paymentKind(o).kind === 'unpaid').length;
   /** On the pill: how many flagged orders exist at all. On the card: how many are in view. */
   const issueCount = orders.filter(hasIssue).length;
   const filteredIssueCount = filtered.filter(hasIssue).length;
@@ -293,7 +432,7 @@ export default function AdminOrdersPage() {
 
       setBulkDone(count ?? ids.length);
       clearSelection();
-      fetchOrders();
+      fetchOrders(orders.length);
     } finally {
       setBulkLoading(false);
     }
@@ -380,7 +519,13 @@ export default function AdminOrdersPage() {
           { label: 'All', value: 'all' },
           { label: 'Paid', value: 'paid' },
           { label: 'Free', value: 'free' },
-        ] as const).map((f) => (
+          { label: 'Refunded', value: 'refunded' },
+          // Only offered when there is something to find: under build 2.1 an unpaid
+          // order shouldn't exist, so a permanent "Unpaid" pill would just be noise.
+          ...(unpaidCount > 0 || paymentFilter === 'unpaid'
+            ? [{ label: `Unpaid (${unpaidCount})`, value: 'unpaid' as const }]
+            : []),
+        ] as { label: string; value: PaymentFilter }[]).map((f) => (
           <button
             key={f.value}
             onClick={() => setPaymentFilter(f.value)}
@@ -407,19 +552,33 @@ export default function AdminOrdersPage() {
         </button>
       </div>
 
-      {/* Summary */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-5">
+      {loadError && (
+        <div className="mb-5 rounded-2xl bg-danger/10 px-5 py-4 font-body text-sm text-text">
+          <strong className="font-accent text-danger">Couldn&apos;t load orders.</strong> What&apos;s
+          below may be out of date or incomplete. The database said:{' '}
+          <code className="rounded bg-surface px-1 py-0.5 font-accent text-xs">{loadError}</code>
+        </div>
+      )}
+
+      {/* Summary — the same words, and the same arithmetic, as the dashboard */}
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-4 mb-2">
         <Card>
           <p className="text-sm text-text-light">Orders</p>
           <p className="text-2xl font-heading font-bold">{filtered.length}</p>
         </Card>
         <Card>
-          <p className="text-sm text-text-light">Revenue</p>
-          <p className="text-2xl font-heading font-bold">${totalRevenue.toFixed(2)}</p>
+          <p className="text-sm text-text-light">Sales</p>
+          <p className="text-2xl font-heading font-bold">{formatMoney(money.salesCents)}</p>
+          <p className="text-xs text-text-light">Drinks, after codes</p>
+        </Card>
+        <Card>
+          <p className="text-sm text-text-light">Collected by card</p>
+          <p className="text-2xl font-heading font-bold">{formatMoney(money.collectedCents)}</p>
+          <p className="text-xs text-text-light">Less refunds</p>
         </Card>
         <Card>
           <p className="text-sm text-text-light">Donations</p>
-          <p className="text-2xl font-heading font-bold">${totalDonations.toFixed(2)}</p>
+          <p className="text-2xl font-heading font-bold">{formatMoney(money.donationCents)}</p>
         </Card>
         <Card className={filteredIssueCount > 0 ? 'border border-danger/30 bg-danger/5' : ''}>
           <p className="text-sm text-text-light">Flagged issues</p>
@@ -430,6 +589,14 @@ export default function AdminOrdersPage() {
           </p>
         </Card>
       </div>
+
+      <p className="mb-5 font-body text-xs text-text-light">
+        {hasMore
+          ? `Totals cover the ${orders.length} most recent orders loaded so far — load more below for older ones.`
+          : 'Totals cover every order matching the date and archive filters.'}
+        {cancelledInView > 0 &&
+          ` ${cancelledInView} cancelled order${cancelledInView === 1 ? ' is' : 's are'} listed but not counted, the same as on the dashboard.`}
+      </p>
 
       {/* Selection / bulk-action bar */}
       {filtered.length > 0 && (
@@ -515,6 +682,28 @@ export default function AdminOrdersPage() {
                       </h3>
                       <OrderStatusBadge status={order.status} />
                       <PaymentBadge status={order.payment_status} />
+                      {/* Why a free order was free: event, code, write-in or $0 on the
+                          menu. Older orders didn't record it; theirs is a best guess. */}
+                      {(() => {
+                        const { kind, guessed } = paymentKind(order);
+                        if (!isFreeKind(kind)) return null;
+                        return (
+                          <span
+                            className="font-accent text-[11px] text-text-light"
+                            title={guessed ? 'An older order that did not record why it was free — this is a best guess' : undefined}
+                          >
+                            {PAYMENT_KIND_SHORT[kind]}
+                            {guessed ? '?' : ''}
+                          </span>
+                        );
+                      })()}
+                      {(order.refunded_amount ?? 0) > 0 && (
+                        <span className="rounded-full bg-warning/10 px-2 py-0.5 font-accent text-[11px] font-bold text-text-dark">
+                          {(order.refunded_amount ?? 0) >= order.total
+                            ? 'Refunded'
+                            : `Refunded ${formatMoney(Math.round((order.refunded_amount ?? 0) * 100))}`}
+                        </span>
+                      )}
                       {hasIssue(order) && (
                         <span className="rounded-full bg-danger px-2 py-0.5 font-accent text-[11px] font-bold uppercase text-white">
                           ⚠ Issue
@@ -592,6 +781,8 @@ export default function AdminOrdersPage() {
                     <p className="text-xs text-text-light mb-4">No item details available</p>
                   )}
 
+                  <PaymentDetails order={order} />
+
                   {/* Action buttons */}
                   <div className="flex gap-2 flex-wrap">
                     {showArchived ? (
@@ -637,13 +828,25 @@ export default function AdminOrdersPage() {
             </Card>
           );
         })}
-        {filtered.length === 0 && (
+        {filtered.length === 0 && !loadError && (
           <Card className="text-center py-8">
             <p className="text-text-light">
               {showArchived ? 'No archived orders' : 'No orders found'}
               {dateFilter ? ' for this date' : ''}
+              {hasMore ? ' in the orders loaded so far' : ''}
             </p>
           </Card>
+        )}
+
+        {hasMore && (
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+            <Button variant="ghost" className="border border-gray-200" onClick={() => loadMore(false)} disabled={loadingMore}>
+              {loadingMore ? 'Loading…' : `Load ${PAGE} more`}
+            </Button>
+            <Button variant="ghost" className="border border-gray-200" onClick={() => loadMore(true)} disabled={loadingMore}>
+              Load all
+            </Button>
+          </div>
         )}
       </div>
 
@@ -824,6 +1027,78 @@ export default function AdminOrdersPage() {
             </div>
           )}
         </Modal>
+      )}
+    </div>
+  );
+}
+
+/**
+ * How an order was paid for, in the expanded row: the method and card brand, what Stripe
+ * kept, any refund, and a link straight to the payment in Stripe — the thing an admin
+ * actually needs when someone says "I was charged twice".
+ *
+ * The orders query is `select('*')`, so a column that doesn't exist yet is simply absent
+ * from the row; `'payment_method' in order` is how this tells "not recorded on this
+ * database" from "recorded, but Stripe hasn't reported it yet".
+ */
+function PaymentDetails({ order }: { order: FullOrder }) {
+  const recorded = 'payment_method' in order;
+  const { kind, guessed } = paymentKind(order);
+  const method = paymentMethodLabel(order.payment_method);
+  const brand = cardBrandLabel(order.card_brand);
+  const dollars = (n: number | null | undefined) =>
+    n === null || n === undefined ? null : formatMoney(Math.round(n * 100));
+
+  const rows: { label: string; value: string }[] = [];
+  if (kind === 'paid') {
+    rows.push({
+      label: 'Paid with',
+      value: method ? [method, brand].filter(Boolean).join(' · ') : recorded ? 'Not reported by Stripe yet' : '—',
+    });
+    rows.push({
+      label: 'Stripe fee',
+      value: dollars(order.stripe_fee) ?? (recorded ? 'Not reported by Stripe yet' : '—'),
+    });
+    if (order.stripe_net !== null && order.stripe_net !== undefined) {
+      rows.push({ label: 'Reached the bank', value: dollars(order.stripe_net) ?? '—' });
+    }
+  } else {
+    rows.push({
+      label: 'Why it was free',
+      value: isFreeKind(kind) ? `${PAYMENT_KIND_SHORT[kind]}${guessed ? ' (best guess — older order)' : ''}` : 'Unpaid',
+    });
+  }
+  if ((order.refunded_amount ?? 0) > 0) {
+    rows.push({
+      label: 'Refunded',
+      value: `${dollars(order.refunded_amount)}${order.refunded_at ? ` · ${new Date(order.refunded_at).toLocaleString()}` : ''}`,
+    });
+  }
+  if (order.coupon?.code) rows.push({ label: 'Code', value: order.coupon.code.toUpperCase() });
+  if (order.pricing_mode) rows.push({ label: 'Event pricing', value: order.pricing_mode });
+  if (order.list_subtotal !== null && order.list_subtotal !== undefined) {
+    rows.push({ label: 'Menu value', value: dollars(order.list_subtotal) ?? '—' });
+  }
+
+  return (
+    <div className="mb-4 rounded-xl bg-bg px-4 py-3">
+      <dl className="grid grid-cols-1 gap-x-6 gap-y-1 sm:grid-cols-2">
+        {rows.map((r) => (
+          <div key={r.label} className="flex justify-between gap-3 text-xs">
+            <dt className="text-text-light">{r.label}</dt>
+            <dd className="text-right font-accent font-semibold text-text-dark">{r.value}</dd>
+          </div>
+        ))}
+      </dl>
+      {order.stripe_payment_id && (
+        <a
+          href={stripeDashboardUrl(order.stripe_payment_id, STRIPE_KEY)}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="mt-2 inline-block font-accent text-xs font-semibold text-primary underline"
+        >
+          View in Stripe ↗
+        </a>
       )}
     </div>
   );

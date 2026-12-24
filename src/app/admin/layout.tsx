@@ -30,6 +30,15 @@ const quickLinks = [
 export default function AdminLayout({ children }: { children: React.ReactNode }) {
   const [authed, setAuthed] = useState<boolean | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  /**
+   * Signed in is not the same as admin. Since supabase-secure-payments.sql, changes only
+   * save for logins on the `staff_users` list — and a refused UPDATE doesn't error, it
+   * just changes nothing, so without this bar an admin who isn't on the list would spend
+   * a morning "saving" prices that never moved. `false` only when the database actually
+   * answered no; an error (the migration hasn't run, so there is no `is_admin()` yet)
+   * shows nothing, because before the migration every login can still save.
+   */
+  const [notAdmin, setNotAdmin] = useState(false);
   const router = useRouter();
   const pathname = usePathname();
 
@@ -37,6 +46,9 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
     supabase.auth.getSession().then(({ data }) => {
       if (data.session) {
         setAuthed(true);
+        supabase.rpc('is_admin').then(({ data: isAdmin, error }) => {
+          setNotAdmin(!error && isAdmin === false);
+        });
       } else {
         setAuthed(false);
         if (pathname !== '/admin/login') router.push('/admin/login');
@@ -167,6 +179,12 @@ export default function AdminLayout({ children }: { children: React.ReactNode })
             {navItems.find((n) => isActive(n.href, n.exact))?.label ?? 'Admin'}
           </h1>
         </div>
+
+        {notAdmin && (
+          <div className="shrink-0 border-b border-warning/40 bg-warning/10 px-4 py-2 font-body text-sm text-text-dark">
+            Signed in, but not on the admin list — changes won&apos;t save. See STRIPE-SETUP.md.
+          </div>
+        )}
 
         <main className="flex-1 p-4 lg:p-6 overflow-auto">
           {children}

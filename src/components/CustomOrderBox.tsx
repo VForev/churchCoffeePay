@@ -2,31 +2,28 @@
 
 import { useState } from 'react';
 import { useRouter } from 'next/navigation';
-import { supabase } from '@/lib/supabase';
-import { markOrderItemsComplete } from '@/lib/label-print';
-import { insertOrderRow } from '@/lib/order-insert';
 import { useSubmitLock, type SubmitOutcome } from '@/lib/submit-lock';
 import { getDeviceId } from '@/lib/device';
 import { rememberMyOrder } from '@/lib/my-order';
-import { fetchSpamSettings, isSpamLimitError, orderInsertError } from '@/lib/rate-limit';
+import { browserTimeZone, prepareOrder } from '@/lib/order-api';
 import Card from '@/components/ui/Card';
 import Button from '@/components/ui/Button';
 import Input, { TextArea } from '@/components/ui/Input';
 import { validateFullName, MAX_NAME_LENGTH } from '@/lib/profanity';
-import {
-  verifyAccessCode,
-  clearActiveUnlock,
-  CUSTOM_ORDER_ITEM_ID,
-  type AccessUnlock,
-} from '@/lib/access-code';
+import { clearActiveUnlock, type AccessUnlock } from '@/lib/access-code';
 import { fetchShopConfig, getShopStatus } from '@/lib/shop';
-import { recordCodeUses } from '@/lib/codes';
 
 /**
  * Free-text "write your own order" box, shown only when an access code allows it
  * (e.g. a brothers' meeting). The typed request rides along as the hidden Custom Order
  * item's special instructions, so it lands on the barista board and printed label like
  * any other order. It's a free order — no payment, no cart.
+ *
+ * The server makes it (`prepareOrder({ kind: 'write_in' })`): it re-checks the code is
+ * still active and still opens the write-in box, applies the spam limit, and writes the
+ * order with its one drink row, item count and code use in a single transaction. This
+ * box used to do all of that itself with the public key — including deleting the order
+ * again if the drink row failed — and none of it is possible from a browser any more.
  */
 export default function CustomOrderBox({
   unlock,
@@ -79,94 +76,67 @@ export default function CustomOrderBox({
     setSubmitting(true);
     setError('');
 
-    // A lock stops write-ins too, and this page may have been sitting open since before
-    // it went on — so ask the database, not the state we loaded with.
+    // Fast feedback only — the server checks the lock again, and it is the one that
+    // counts. A lock stops write-ins too, and this page may have been sitting open since
+    // before it went on, so ask the database rather than the state we loaded with.
     const config = await fetchShopConfig();
-    const shopStatus = getShopStatus(config.settings, config.hours);
-    if (shopStatus.isLocked) {
-      clearActiveUnlock();
-      setSubmitting(false);
-      setError('Ordering has been closed — your order was not sent.');
-      return 'try-again';
+    if (getShopStatus(config.settings, config.hours).isLocked) {
+      return stop('Ordering has been closed — your order was not sent.', { forgetCode: true });
     }
 
-    // Re-verify the code is still active and still allows write-ins before we place it.
-    const fresh = await verifyAccessCode(unlock.code);
-    if (!fresh || !fresh.allowCustomOrder) {
-      clearActiveUnlock();
-      setSubmitting(false);
-      setError('This code can no longer place write-in orders — check with the team.');
-      return 'try-again';
-    }
-
-    // `device_id` comes from supabase-order-rate-limit.sql; a shop that hasn't run it
-    // has no spam limit, which is the documented behaviour — it must not also mean every
-    // write-in order fails. insertOrderRow drops the column and places the order.
-    const { data: order, error: orderError } = await insertOrderRow<{ id: string }>({
-      customer_name: name.trim(),
-      status: 'pending',
-      subtotal: 0,
-      discount_amount: 0,
-      tip_amount: 0,
-      total: 0,
-      payment_status: 'free',
-      order_source: 'mobile',
-      device_id: getDeviceId(),
-      // The code that unlocked the write-in box can also be a priority code.
-      ...(fresh.isPriority && { is_priority: true }),
-    });
-
-    if (orderError || !order) {
-      setSubmitting(false);
-      // Write-ins are free and take no card, which makes them the easiest thing on the
-      // site to hammer — so the spam limit's own words go straight to the customer here
-      // rather than a generic "something went wrong" they'd just retry through.
-      setError(
-        isSpamLimitError(orderError)
-          ? orderInsertError(orderError, await fetchSpamSettings())
-          : 'Something went wrong sending your order. Please try again.',
-      );
-      return 'try-again';
-    }
-
-    const { error: itemError } = await supabase.from('order_items').insert({
-      order_id: order.id,
-      menu_item_id: CUSTOM_ORDER_ITEM_ID,
-      quantity: 1,
-      item_price: 0,
-      special_instructions: request.trim(),
-    });
-
-    if (itemError) {
-      // Don't leave a blank order sitting on the board if the item failed to attach.
-      await supabase.from('orders').delete().eq('id', order.id);
-      setSubmitting(false);
-      setError('Something went wrong sending your order. Please try again.');
-      return 'try-again';
-    }
-
-    // One drink, and it's now safely in — lets the printer print immediately
-    // instead of waiting to see whether more drinks are still arriving.
-    await markOrderItemsComplete(order.id, 1);
-
-    await recordCodeUses({
-      orderId: order.id,
-      customerName: name,
+    const result = await prepareOrder({
+      kind: 'write_in',
       source: 'mobile',
-      coupon: null,
-      unlock: fresh,
-      shopClosed: !shopStatus.isOpen,
-      discountAmount: 0,
+      customer_name: name.trim(),
+      write_in_text: request.trim(),
+      unlock_code: unlock.code,
+      device_id: getDeviceId(),
+      time_zone: browserTimeZone(),
+      // A write-in is free by definition. If the server ever disagreed it would say
+      // price_changed rather than charge, and this box has no card form anyway.
+      expected_total_cents: 0,
     });
 
-    // Same as a paid order: the live board pins this to the top of their own screen.
-    rememberMyOrder(order.id);
+    if (result.status === 'placed') {
+      // Same as a paid order: the live board pins this to the top of their own screen.
+      rememberMyOrder(result.order_id);
+      const waitParam = queueWait !== null ? `&wait=${queueWait + 1}` : '';
+      router.push(`/checkout/confirmation?name=${encodeURIComponent(name.trim())}${waitParam}`);
+      // Held: the order is sent and the browser is navigating. The button must not come
+      // back underneath a route transition.
+      return 'finished';
+    }
 
-    const waitParam = queueWait !== null ? `&wait=${queueWait + 1}` : '';
-    router.push(`/checkout/confirmation?name=${encodeURIComponent(name.trim())}${waitParam}`);
-    // Held: the order is sent and the browser is navigating. The button must not come
-    // back underneath a route transition.
-    return 'finished';
+    if (result.status === 'error') {
+      if (result.field === 'name' || result.code === 'name') {
+        setNameError(result.message);
+        return stop(result.message);
+      }
+      // The code stopped working (switched off, used up) or the shop locked: forget the
+      // unlock so the rest of the menu stops offering what it can no longer do.
+      const codeGone = result.code === 'code' || result.code === 'closed' || result.code === 'locked';
+      return stop(result.message, { forgetCode: codeGone });
+    }
+
+    // 'payment_required' / 'price_changed' would mean the server wants money for a
+    // write-in. Nothing has been charged — there is no card on this box — so say so.
+    return stop(
+      result.status === 'price_changed'
+        ? result.message
+        : 'This order can’t be sent from here — please ask at the counter. You have not been charged.',
+    );
+  }
+
+  /**
+   * Every way out of sendOrder() that isn't success. Nothing was sent and nothing was
+   * charged, so the button comes back — 'try-again' is the only outcome that re-arms
+   * the lock, and having it in one place is what stops a future bail-out forgetting to.
+   */
+  function stop(message: string, opts: { forgetCode?: boolean } = {}): SubmitOutcome {
+    if (opts.forgetCode) clearActiveUnlock();
+    setSubmitting(false);
+    setError(message);
+    return 'try-again';
   }
 
   return (

@@ -1,17 +1,41 @@
 [build]
-  command = "next build"
+  # `npm run build`, not `next build`, so the `prebuild` script runs and regenerates
+  # public/print-agent.zip (the "Download printer software" button at /admin/print-setup).
+  # scripts/build-agent-zip.mjs uses only Node's own modules, so it needs nothing extra here.
+  command = "npm run build"
   publish = ".next"
 
 [build.environment]
   NODE_VERSION = "20"
   SECRETS_SCAN_OMIT_KEYS = "NEXT_PUBLIC_SUPABASE_URL,NEXT_PUBLIC_SUPABASE_ANON_KEY,NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY"
 
-# Required environment variables (set these in the Netlify UI):
-#   ACCESS_SECRET                    - shared secret in the Pushpay redirect URL
-#   SESSION_SIGNING_KEY              - HMAC key for signing the session cookie
-#   SUPABASE_SERVICE_ROLE_KEY        - server-only Supabase key
+# Environment variables (set these in the Netlify UI → Site configuration → Environment
+# variables). Mark the server-only ones as secret. The NEXT_PUBLIC_* values are built
+# into the pages, so after changing one the site must be rebuilt.
+#
+# Required:
 #   NEXT_PUBLIC_SUPABASE_URL
 #   NEXT_PUBLIC_SUPABASE_ANON_KEY
-#   NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY
-#   STRIPE_SECRET_KEY
-#   STRIPE_WEBHOOK_SECRET
+#   NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY  - pk_test_… or pk_live_… (same mode as the secret key)
+#   SUPABASE_SERVICE_ROLE_KEY        - server-only Supabase key; the server creates every order with it
+#   STRIPE_SECRET_KEY                - sk_… or rk_… (test/live must match the publishable key,
+#                                      or card payments are switched off with a message saying so)
+#   STRIPE_WEBHOOK_SECRET            - whsec_… from the Stripe webhook for /api/webhooks/stripe
+#   SESSION_SIGNING_KEY              - long random string; signs the staff-PIN cookie and
+#                                      salts the hashed IP used by the card-testing limit
+#
+# Strongly recommended:
+#   SHOP_TIMEZONE                    - e.g. America/Chicago. Opening hours are read in this
+#                                      zone. Without it the server uses the zone each phone
+#                                      reports (which a hand-made request could choose), and
+#                                      falls back to America/New_York.
+#   STAFF_PIN                        - PIN the tablet must enter before it may take counter
+#                                      orders. Unset = counter orders accepted from any device.
+#
+# Optional ("text me when it's ready" — see SMS-SETUP.md):
+#   SMS_ENABLED                      - "true" to switch texting on (after carrier registration)
+#   TELNYX_API_KEY
+#   TELNYX_FROM_NUMBER
+#   TELNYX_MESSAGING_PROFILE_ID
+#
+# No longer used: ACCESS_SECRET (from the old Pushpay-redirect design). It can be deleted.

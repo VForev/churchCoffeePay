@@ -3,12 +3,18 @@
 import Card from '@/components/ui/Card';
 import Badge from '@/components/ui/Badge';
 import { cn } from '@/lib/utils';
+import { formatCents, itemCents, listItemCents, type EventPricing } from '@/lib/pricing';
 import type { MenuItem } from '@/types';
 
 interface MenuCardProps {
   item: MenuItem;
-  eventFree?: boolean;
-  effectivePrice?: number;
+  /**
+   * The running event's prices (src/lib/event-pricing.ts), or null for menu prices.
+   * The card shows what the drink costs TODAY — the same number the cart, the server
+   * and the card charge come to — and, when an event has taken money off, the menu
+   * price struck through beside it so the discount is visible rather than mysterious.
+   */
+  eventPricing?: EventPricing | null;
   /** Ordering is closed — the card still shows, but it can't be tapped. */
   orderingClosed?: boolean;
   onClick: () => void;
@@ -16,13 +22,16 @@ interface MenuCardProps {
 
 export default function MenuCard({
   item,
-  eventFree,
-  effectivePrice,
+  eventPricing = null,
   orderingClosed,
   onClick,
 }: MenuCardProps) {
-  const price = effectivePrice ?? item.base_price;
-  const isFree = eventFree || item.is_free || price === 0;
+  // The drink alone, before add-ins: what "from $x" has always meant on this card.
+  const priceCents = itemCents(item, eventPricing);
+  const listCents = listItemCents(item);
+  const isFree = priceCents === 0;
+  // Only an event can make the price lower than the menu's own.
+  const discounted = priceCents < listCents;
   const soldOut = item.is_sold_out;
   const disabled = soldOut || orderingClosed;
 
@@ -56,18 +65,26 @@ export default function MenuCard({
       </div>
 
       <div className="mt-3 flex items-center justify-between gap-2">
-        {isFree ? (
-          <Badge variant="success">Free</Badge>
-        ) : (
-          <span
-            className={cn(
-              'font-accent text-lg font-bold',
-              soldOut ? 'text-text-light line-through' : 'text-primary',
-            )}
-          >
-            ${price.toFixed(2)}
-          </span>
-        )}
+        <div className="flex items-baseline gap-2">
+          {isFree ? (
+            <Badge variant="success">Free</Badge>
+          ) : (
+            <span
+              className={cn(
+                'font-accent text-lg font-bold',
+                soldOut ? 'text-text-light line-through' : 'text-primary',
+              )}
+            >
+              {formatCents(priceCents)}
+            </span>
+          )}
+          {discounted && !soldOut && (
+            <span className="font-accent text-sm text-text-light line-through">
+              <span className="sr-only">Usually </span>
+              {formatCents(listCents)}
+            </span>
+          )}
+        </div>
 
         {soldOut && (
           <span className="inline-flex items-center rounded-full bg-danger px-3 py-1 font-accent text-xs font-bold uppercase tracking-wide text-white">

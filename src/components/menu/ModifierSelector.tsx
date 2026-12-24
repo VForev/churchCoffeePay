@@ -6,6 +6,7 @@ import Button from '@/components/ui/Button';
 import { TextArea } from '@/components/ui/Input';
 import { cn } from '@/lib/utils';
 import { selectableModifiers, lockedModifiers } from '@/lib/menu';
+import { formatCents, modifierCents, unitPrice, type EventPricing } from '@/lib/pricing';
 import type { MenuItem, ModifierGroup, Modifier } from '@/types';
 
 const DROPDOWN_THRESHOLD = 8; // groups with this many+ options get a searchable list
@@ -15,7 +16,13 @@ interface ModifierSelectorProps {
   onClose: () => void;
   item: MenuItem;
   modifierGroups: ModifierGroup[];
-  eventFree?: boolean;
+  /**
+   * The running event's prices, or null for menu prices. Every "+$x" on an add-in and
+   * the total in the footer come from src/lib/pricing.ts under this event — the same
+   * function the cart and the server use, so the sheet never quotes a price the
+   * payment then disagrees with. An add-in that costs nothing today shows no "+$".
+   */
+  eventPricing?: EventPricing | null;
   /**
    * Options to start ticked — the drink of the day's build, opened from the menu's
    * featured card. Everything else about the sheet is unchanged, which is the point:
@@ -39,7 +46,7 @@ export default function ModifierSelector({
   onClose,
   item,
   modifierGroups,
-  eventFree,
+  eventPricing = null,
   preselectIds,
   onAddToCart,
 }: ModifierSelectorProps) {
@@ -146,16 +153,16 @@ export default function ModifierSelector({
     .every((g) => (selections[g.id] || []).length > 0);
   const canAdd = requiredMet && !blockedGroup && !item.is_sold_out;
 
-  const modifierTotal = Object.values(selections)
-    .flat()
-    .reduce((sum, m) => sum + (eventFree ? 0 : m.price_adjustment), 0);
-  const basePrice = eventFree ? 0 : item.is_free ? 0 : item.base_price;
-  const totalPrice = basePrice + modifierTotal;
+  // One of this drink, built this way, under today's event — exactly what the cart line
+  // will say once it's added.
+  const totalCents = unitPrice(item, Object.values(selections).flat(), eventPricing).unitCents;
+  /** An add-in's price today; 0 hides the "+$" entirely. */
+  const extra = (m: Modifier) => modifierCents(m, eventPricing);
 
   const footerContent = (
     <div className="flex items-center justify-between border-t border-gray-100 px-5 py-4">
       <div className="font-heading text-lg font-bold text-text-dark">
-        {totalPrice === 0 ? <span className="text-success">Free</span> : <span>${totalPrice.toFixed(2)}</span>}
+        {totalCents === 0 ? <span className="text-success">Free</span> : <span>{formatCents(totalCents)}</span>}
       </div>
       <Button onClick={handleAdd} disabled={!canAdd} size="lg">
         Add to Order
@@ -213,10 +220,8 @@ export default function ModifierSelector({
                       <span className="text-xs">🔒</span>
                       {mod.name}
                       {/* A locked option can still cost money — never hide that. */}
-                      {mod.price_adjustment > 0 && !eventFree && (
-                        <span className="font-accent text-xs">
-                          +${mod.price_adjustment.toFixed(2)}
-                        </span>
+                      {extra(mod) > 0 && (
+                        <span className="font-accent text-xs">+{formatCents(extra(mod))}</span>
                       )}
                       <span className="font-accent text-xs opacity-70">Included</span>
                     </span>
@@ -251,8 +256,8 @@ export default function ModifierSelector({
                           className="inline-flex items-center gap-1 rounded-full bg-primary px-2.5 py-1 font-body text-xs text-white"
                         >
                           {mod.name}
-                          {mod.price_adjustment > 0 && !eventFree && (
-                            <span className="opacity-75">+${mod.price_adjustment.toFixed(2)}</span>
+                          {extra(mod) > 0 && (
+                            <span className="opacity-75">+{formatCents(extra(mod))}</span>
                           )}
                           <button
                             type="button"
@@ -322,10 +327,9 @@ export default function ModifierSelector({
                                 Sold out
                               </span>
                             ) : (
-                              modifier.price_adjustment > 0 &&
-                              !eventFree && (
+                              extra(modifier) > 0 && (
                                 <span className="ml-2 shrink-0 font-accent text-xs text-primary">
-                                  +${modifier.price_adjustment.toFixed(2)}
+                                  +{formatCents(extra(modifier))}
                                 </span>
                               )
                             )}
@@ -363,10 +367,9 @@ export default function ModifierSelector({
                             Sold out
                           </span>
                         ) : (
-                          modifier.price_adjustment > 0 &&
-                          !eventFree && (
+                          extra(modifier) > 0 && (
                             <span className="ml-1 text-xs opacity-75">
-                              +${modifier.price_adjustment.toFixed(2)}
+                              +{formatCents(extra(modifier))}
                             </span>
                           )
                         )}

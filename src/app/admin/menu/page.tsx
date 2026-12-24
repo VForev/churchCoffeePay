@@ -9,6 +9,7 @@ import Card from '@/components/ui/Card';
 import Modal from '@/components/ui/Modal';
 import Badge from '@/components/ui/Badge';
 import { cn } from '@/lib/utils';
+import { explainAdminWriteError, NOTHING_SAVED, parseAdminPrice } from '@/lib/admin-errors';
 import type {
   Category,
   MenuItem,
@@ -30,7 +31,14 @@ export default function AdminMenuPage() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [items, setItems] = useState<MenuItem[]>([]);
   const [loading, setLoading] = useState(true);
-  const [editItem, setEditItem] = useState<Partial<MenuItem> | null>(null);
+  /**
+   * `_priceText` is what is in the Price box, as typed. `base_price` only ever holds the
+   * last value that parsed as a price, so clearing the box (or typing "abc") can't save
+   * NaN — it keeps the previous price and the box says so.
+   */
+  const [editItem, setEditItem] = useState<(Partial<MenuItem> & { _priceText?: string }) | null>(null);
+  const [itemError, setItemError] = useState('');
+  const [catError, setCatError] = useState('');
   const [editCat, setEditCat] = useState<Partial<Category> | null>(null);
   const [optionsItem, setOptionsItem] = useState<MenuItem | null>(null);
   const [saving, setSaving] = useState(false);
@@ -50,31 +58,44 @@ export default function AdminMenuPage() {
   async function saveItem() {
     if (!editItem) return;
     setSaving(true);
+    setItemError('');
+    // Rounded to the cent here too: a price that reached state some other way (an old
+    // row with 4.755 in it) still goes back as a real decimal(10,2) value.
+    const basePrice = Math.round((Number(editItem.base_price) || 0) * 100) / 100;
+    let error: unknown = null;
     if (editItem.id) {
-      await supabase.from('menu_items').update({
+      // `.select('id')` so a save that row-level security quietly ignored (no error,
+      // zero rows) is reported instead of closing as if it worked.
+      const res = await supabase.from('menu_items').update({
         name: editItem.name,
         description: editItem.description,
         category_id: editItem.category_id,
-        base_price: editItem.base_price,
+        base_price: basePrice,
         is_free: editItem.is_free,
         is_available: editItem.is_available,
         image_url: editItem.image_url,
         display_order: editItem.display_order,
-      }).eq('id', editItem.id);
+      }).eq('id', editItem.id).select('id');
+      error = res.error ?? (res.data && res.data.length === 0 ? NOTHING_SAVED : null);
     } else {
       const maxOrder = items.filter((i) => i.category_id === editItem.category_id).length;
-      await supabase.from('menu_items').insert({
+      const res = await supabase.from('menu_items').insert({
         name: editItem.name,
         description: editItem.description,
         category_id: editItem.category_id,
-        base_price: editItem.base_price || 0,
+        base_price: basePrice,
         is_free: editItem.is_free || false,
         is_available: editItem.is_available ?? true,
         image_url: editItem.image_url,
         display_order: maxOrder,
       });
+      error = res.error;
     }
     setSaving(false);
+    if (error) {
+      setItemError(explainAdminWriteError(error));
+      return;
+    }
     setEditItem(null);
     fetchData();
   }
@@ -82,20 +103,28 @@ export default function AdminMenuPage() {
   async function saveCat() {
     if (!editCat) return;
     setSaving(true);
+    setCatError('');
+    let error: unknown = null;
     if (editCat.id) {
-      await supabase.from('categories').update({
+      const res = await supabase.from('categories').update({
         name: editCat.name,
         display_order: editCat.display_order,
         is_active: editCat.is_active,
-      }).eq('id', editCat.id);
+      }).eq('id', editCat.id).select('id');
+      error = res.error ?? (res.data && res.data.length === 0 ? NOTHING_SAVED : null);
     } else {
-      await supabase.from('categories').insert({
+      const res = await supabase.from('categories').insert({
         name: editCat.name,
         display_order: categories.length,
         is_active: editCat.is_active ?? true,
       });
+      error = res.error;
     }
     setSaving(false);
+    if (error) {
+      setCatError(explainAdminWriteError(error));
+      return;
+    }
     setEditCat(null);
     fetchData();
   }
@@ -136,7 +165,7 @@ export default function AdminMenuPage() {
       .update({ is_available: !item.is_available })
       .eq('id', item.id);
     if (error) {
-      alert(`Could not update availability: ${error.message}`);
+      alert(`Could not update availability: ${explainAdminWriteError(error)}`);
       return;
     }
     fetchData();
@@ -149,7 +178,7 @@ export default function AdminMenuPage() {
       .update({ is_sold_out: !item.is_sold_out })
       .eq('id', item.id);
     if (error) {
-      alert(`Could not update stock: ${error.message}`);
+      alert(`Could not update stock: ${explainAdminWriteError(error)}`);
       return;
     }
     fetchData();
@@ -164,10 +193,10 @@ export default function AdminMenuPage() {
       <div className="flex items-center justify-between mb-6 flex-wrap gap-2">
         <h1 className="text-2xl font-heading font-bold text-text-dark">Menu Management</h1>
         <div className="flex gap-2">
-          <Button size="sm" variant="ghost" className="border border-gray-200" onClick={() => setEditCat({ name: '', display_order: categories.length, is_active: true })}>
+          <Button size="sm" variant="ghost" className="border border-gray-200" onClick={() => { setCatError(''); setEditCat({ name: '', display_order: categories.length, is_active: true }); }}>
             + Category
           </Button>
-          <Button size="sm" onClick={() => setEditItem({ name: '', description: '', category_id: sortedCats[0]?.id, base_price: 0, is_free: false, is_available: true, display_order: 0 })}>
+          <Button size="sm" onClick={() => { setItemError(''); setEditItem({ name: '', description: '', category_id: sortedCats[0]?.id, base_price: 0, is_free: false, is_available: true, display_order: 0 }); }}>
             + Menu Item
           </Button>
         </div>
@@ -202,7 +231,7 @@ export default function AdminMenuPage() {
                   {cat.is_active ? 'Active' : 'Hidden'}
                 </Badge>
               </div>
-              <button onClick={() => setEditCat(cat)} className="text-sm text-primary hover:underline cursor-pointer px-2 py-1">
+              <button onClick={() => { setCatError(''); setEditCat(cat); }} className="text-sm text-primary hover:underline cursor-pointer px-2 py-1">
                 Edit
               </button>
             </div>
@@ -281,7 +310,7 @@ export default function AdminMenuPage() {
                       >
                         {item.is_available ? 'Hide' : 'Show'}
                       </button>
-                      <button onClick={() => setEditItem(item)} className="text-sm text-primary hover:underline cursor-pointer px-2 py-1">Edit</button>
+                      <button onClick={() => { setItemError(''); setEditItem(item); }} className="text-sm text-primary hover:underline cursor-pointer px-2 py-1">Edit</button>
                     </div>
                   </div>
                 </Card>
@@ -309,7 +338,23 @@ export default function AdminMenuPage() {
                   {sortedCats.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
                 </select>
               </div>
-              <Input label="Price" type="number" step="0.01" min="0" value={editItem.base_price || 0} onChange={(e) => setEditItem({ ...editItem, base_price: parseFloat(e.target.value) })} />
+              <Input
+                label="Price"
+                type="number"
+                step="0.01"
+                min="0"
+                value={editItem._priceText ?? String(editItem.base_price ?? 0)}
+                onChange={(e) => {
+                  const text = e.target.value;
+                  const parsed = parseAdminPrice(text);
+                  setEditItem({ ...editItem, _priceText: text, ...(parsed === null ? {} : { base_price: parsed }) });
+                }}
+                error={
+                  editItem._priceText !== undefined && parseAdminPrice(editItem._priceText) === null
+                    ? `Not a price — saving keeps $${(Number(editItem.base_price) || 0).toFixed(2)}`
+                    : undefined
+                }
+              />
             </div>
             <Input label="Image URL" value={editItem.image_url || ''} onChange={(e) => setEditItem({ ...editItem, image_url: e.target.value })} placeholder="https://..." />
             <div className="flex gap-4 flex-wrap">
@@ -326,6 +371,7 @@ export default function AdminMenuPage() {
               <Button variant="ghost" onClick={() => setEditItem(null)}>Cancel</Button>
               <Button onClick={saveItem} disabled={saving || !editItem.name}>{saving ? 'Saving...' : 'Save'}</Button>
             </div>
+            {itemError && <p className="text-sm text-danger">{itemError}</p>}
           </div>
         )}
       </Modal>
@@ -348,6 +394,7 @@ export default function AdminMenuPage() {
               <Button variant="ghost" onClick={() => setEditCat(null)}>Cancel</Button>
               <Button onClick={saveCat} disabled={saving || !editCat.name}>{saving ? 'Saving...' : 'Save'}</Button>
             </div>
+            {catError && <p className="text-sm text-danger">{catError}</p>}
           </div>
         )}
       </Modal>
@@ -457,7 +504,7 @@ function ItemOptionsModal({ item, onClose }: { item: MenuItem; onClose: () => vo
     const failure =
       deleteLinksError || insertLinksError || deleteOverridesError || insertOverridesError;
     if (failure) {
-      setError(failure.message);
+      setError(explainAdminWriteError(failure));
       return;
     }
     onClose();

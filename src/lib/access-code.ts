@@ -1,16 +1,23 @@
 'use client';
 
 import { supabase } from './supabase';
-import type { AccessCode, Coupon } from '@/types';
+import { CODE_LOOKUP_PATH, type CodeLookupResponse } from './order-contract';
 
 /**
  * Access-code unlock: when the shop is closed, a valid code lets one group order
  * anyway. A code can be limited to a single menu category — e.g. a brothers' meeting
  * that may order teas but nothing else.
  *
- * Since supabase-codes.sql an "access code" is just a code in `coupons` with
- * `unlocks_ordering` ticked — the same code can also be priority and carry a discount.
- * Before it runs, unlocks still come from the old `access_codes` table.
+ * An "access code" is just a code in `coupons` with `unlocks_ordering` ticked
+ * (supabase-codes.sql) — the same code can also be priority and carry a discount.
+ *
+ * THE BROWSER CAN'T READ `coupons` ANY MORE. supabase-secure-payments.sql made that
+ * table admin-only, because a public SELECT on it handed every free and priority code
+ * to anyone who opened the developer console. A customer now asks the server about ONE
+ * code, the one they typed, through `/api/codes/lookup` — and the server answers about
+ * that code and nothing else. (The old `access_codes` table, from before the merge, is
+ * never read: secure-payments requires supabase-codes.sql, and reading the old table
+ * would let a code an admin has since switched off keep opening the shop.)
  *
  * The unlock is held in module memory, not sessionStorage, on purpose:
  *  - It survives client-side navigation (menu → checkout) so nobody is re-prompted
@@ -18,8 +25,10 @@ import type { AccessCode, Coupon } from '@/types';
  *  - It is wiped by a full page reload / reopen, so restarting the ordering page
  *    always asks for the code again. It never lingers for the next person.
  *
- * It is always re-verified against the database before an order is actually placed,
- * so a code disabled mid-service can't ride a stale unlock through checkout.
+ * None of this is the gate. The server re-checks the code itself when the order is
+ * placed (`unlock_code` on the prepare request), so a code disabled mid-service can't
+ * ride a stale unlock through — the checks in the browser are for fast, friendly
+ * feedback only.
  */
 
 /**
@@ -49,20 +58,16 @@ export interface AccessUnlock {
 let activeUnlock: AccessUnlock | null = null;
 
 /**
- * Whether supabase-codes.sql has run — i.e. whether unlocks live in `coupons` (the
- * merged codes) or still in the old `access_codes` table. Asked once per page load.
- *
- * It matters for more than convenience: after the merge the old table is left in place,
- * still holding every code as it was. Reading it then would let a code the admin has
- * since switched off at /admin/coupons keep opening the shop.
+ * Whether supabase-codes.sql has run — i.e. whether `coupons` has the access-code
+ * columns. Only the admin pages ask this now (they're signed in, so they can read
+ * `coupons`); customer screens never fall back to the old `access_codes` table.
  */
 let migrated: boolean | null = null;
 export async function codesMigrated(): Promise<boolean> {
   if (migrated !== null) return migrated;
   const { error } = await supabase.from('coupons').select('unlocks_ordering').limit(1);
   // Only a genuinely missing column means "not migrated". Anything else — church wifi
-  // dropping for a second — answers "migrated" without remembering it: wrongly falling
-  // back to the old table is the dangerous direction, so a blip must never cause it.
+  // dropping for a second — answers "migrated" without remembering it.
   if (!error) migrated = true;
   // A select names it unquoted ("column coupons.unlocks_ordering does not exist").
   else if (error.code === '42703' || /unlocks_ordering/.test(error.message ?? '')) migrated = false;
@@ -70,92 +75,42 @@ export async function codesMigrated(): Promise<boolean> {
   return migrated;
 }
 
-/** Why a code can't be used right now, or null if it can. */
-export function codeProblem(row: Pick<Coupon, 'expires_at' | 'max_uses' | 'times_used'>): string | null {
-  if (row.expires_at && new Date(row.expires_at) < new Date()) return 'That code has expired.';
-  if (row.max_uses && row.times_used >= row.max_uses) return 'That code has been used up.';
-  return null;
-}
+const LOOKUP_NETWORK_ERROR =
+  'We couldn’t check that code — check your connection and try again.';
 
-/** The unlock a code grants, or null if it isn't an opens-ordering code. */
-export async function unlockFromCoupon(row: Coupon): Promise<AccessUnlock | null> {
-  if (!row.unlocks_ordering) return null;
-  let categoryName: string | null = null;
-  if (row.allowed_category_id) {
-    const { data } = await supabase
-      .from('categories')
-      .select('name')
-      .eq('id', row.allowed_category_id)
-      .maybeSingle();
-    categoryName = data?.name ?? null;
+/**
+ * Asks the server about ONE typed code. Never throws: a network failure comes back as
+ * `{ ok: false, error }` with words a customer can act on.
+ *
+ * Shared by `lookupCode()` (src/lib/codes.ts, the code box) and `verifyAccessCode()`
+ * below, so there is exactly one place that talks to /api/codes/lookup.
+ */
+export async function askServerAboutCode(raw: string): Promise<CodeLookupResponse> {
+  const code = raw.trim().toUpperCase();
+  if (!code) return { ok: false, error: 'Type your code first.' };
+  try {
+    const res = await fetch(CODE_LOOKUP_PATH, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      body: JSON.stringify({ code }),
+    });
+    const body = (await res.json().catch(() => null)) as CodeLookupResponse | null;
+    if (body && typeof body === 'object' && typeof body.ok === 'boolean') return body;
+    return { ok: false, error: LOOKUP_NETWORK_ERROR };
+  } catch {
+    return { ok: false, error: LOOKUP_NETWORK_ERROR };
   }
-  return {
-    code: row.code,
-    couponId: row.id,
-    label: row.label ?? '',
-    allowedCategoryId: row.allowed_category_id ?? null,
-    allowedCategoryName: categoryName,
-    allowCustomOrder: row.allow_custom_order ?? false,
-    customOrderNote: row.custom_order_note ?? null,
-    isPriority: row.is_priority ?? false,
-  };
 }
 
 /**
  * Looks up a code; returns the unlock only if it exists, is active, and opens ordering.
- * This is the re-check run right before an order is placed, so it also refuses a code
- * that has expired or been used up since it was typed in.
+ * The server refuses a code that has expired or been used up since it was typed in, so
+ * this is also the "is it still good?" re-check run right before an order is sent.
  */
 export async function verifyAccessCode(raw: string): Promise<AccessUnlock | null> {
-  const code = raw.trim().toUpperCase();
-  if (!code) return null;
-
-  if (await codesMigrated()) {
-    const { data } = await supabase
-      .from('coupons')
-      .select('*')
-      .eq('code', code)
-      .eq('is_active', true)
-      .maybeSingle();
-    if (!data || codeProblem(data as Coupon)) return null;
-    return unlockFromCoupon(data as Coupon);
-  }
-
-  return verifyLegacyAccessCode(code);
-}
-
-/** The old access_codes table, for a database that hasn't run supabase-codes.sql. */
-async function verifyLegacyAccessCode(code: string): Promise<AccessUnlock | null> {
-  const { data } = await supabase
-    .from('access_codes')
-    .select(
-      'code, label, is_active, allowed_category_id, allow_custom_order, custom_order_note, category:categories(name)',
-    )
-    .eq('code', code)
-    .eq('is_active', true)
-    .maybeSingle();
-
-  if (!data) return null;
-
-  const row = data as Pick<
-    AccessCode,
-    'code' | 'label' | 'allowed_category_id' | 'allow_custom_order' | 'custom_order_note'
-  > & {
-    category: { name: string } | { name: string }[] | null;
-  };
-  // PostgREST can hand back the embedded row as an object or a single-element array.
-  const category = Array.isArray(row.category) ? row.category[0] : row.category;
-
-  return {
-    code: row.code,
-    couponId: null,
-    label: row.label,
-    allowedCategoryId: row.allowed_category_id,
-    allowedCategoryName: category?.name ?? null,
-    allowCustomOrder: row.allow_custom_order ?? false,
-    customOrderNote: row.custom_order_note ?? null,
-    isPriority: false,
-  };
+  const result = await askServerAboutCode(raw);
+  return result.ok ? (result.unlock ?? null) : null;
 }
 
 /** Whether this unlock permits ordering an item in the given category. */

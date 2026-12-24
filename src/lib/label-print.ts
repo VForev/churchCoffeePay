@@ -2,10 +2,15 @@
  * The website's half of cup-label printing.
  *
  * The website never talks to the printer — it writes columns on `orders` and the
- * print agent on the shop PC reacts. Two of those columns come from a migration a
+ * print agent on the shop PC reacts. One of those columns comes from a migration a
  * shop may not have run yet (supabase-label-cups.sql), so everything here degrades
- * instead of failing: an order must still go through on a database that's a
- * migration behind.
+ * instead of failing.
+ *
+ * `orders.item_count` — "every drink on this order is in", which the agent waits for
+ * before printing — used to be stamped from here by the browser after it had inserted
+ * the drinks one at a time. The server now writes the order and all its drinks in one
+ * transaction (`place_order()` in supabase-secure-payments.sql) and sets item_count in
+ * that same transaction; the database refuses it from a browser.
  */
 
 import { supabase } from './supabase';
@@ -23,25 +28,6 @@ function isMissingColumn(error: { code?: string; message?: string } | null): boo
 export const CUP_PRINT_MIGRATION =
   'Per-cup printing needs one more database column. Run supabase-label-cups.sql in the ' +
   'Supabase SQL editor, then try again.';
-
-/**
- * "Every drink on this order is now in the database."
- *
- * Call it once, after the last order_item insert. The print agent waits for this
- * before printing, which is what stops a three-drink order printing a single cup —
- * the agent's realtime event otherwise arrives mid-way through the item inserts.
- *
- * Best-effort by design: the order has already been paid for and placed by the time
- * this runs, so a failure here must never surface to the customer. Without it the
- * agent falls back to waiting for the item count to stop changing.
- */
-export async function markOrderItemsComplete(orderId: string, itemCount: number): Promise<void> {
-  try {
-    await supabase.from('orders').update({ item_count: itemCount }).eq('id', orderId);
-  } catch {
-    /* the agent has a fallback — never block an order on this */
-  }
-}
 
 /**
  * Ask the shop PC to print an order's labels.

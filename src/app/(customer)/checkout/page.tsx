@@ -3,22 +3,16 @@
 import { useState, useEffect } from 'react';
 import { useRouter } from 'next/navigation';
 import { Elements, CardElement, useStripe, useElements } from '@stripe/react-stripe-js';
+import type { StripeCardElementOptions } from '@stripe/stripe-js';
 import { stripePromise } from '@/lib/stripe';
 import { supabase } from '@/lib/supabase';
-import { markOrderItemsComplete } from '@/lib/label-print';
-import { insertOrderRow } from '@/lib/order-insert';
-import { describeCode, isUnlockOnly, lookupCode, recordCodeUses } from '@/lib/codes';
+import { describeCode, isUnlockOnly, lookupCode } from '@/lib/codes';
 import { useSubmitLock, type SubmitOutcome } from '@/lib/submit-lock';
-import { flagOrderIssue } from '@/lib/order-issues';
 import { getDeviceId } from '@/lib/device';
 import { rememberMyOrder } from '@/lib/my-order';
-import {
-  checkSpamLimit,
-  fetchSpamSettings,
-  isSpamLimitError,
-  orderInsertError,
-  spamBlockMessage,
-} from '@/lib/rate-limit';
+import { browserTimeZone, completeOrder, prepareOrder } from '@/lib/order-api';
+import { fetchEventPricing, subscribeEventPricing } from '@/lib/event-pricing';
+import { formatCents } from '@/lib/pricing';
 import { cartStore } from '@/lib/cart-store';
 import { useCart } from '@/lib/hooks';
 import {
@@ -35,16 +29,20 @@ import {
   unlockAllowsCategory,
   type AccessUnlock,
 } from '@/lib/access-code';
+import { fetchSmsEnabled, phoneError, wantsReadyText } from '@/lib/sms';
+import ReadyTextOptIn, { READY_TEXT_PHONE_ID } from '@/components/ReadyTextOptIn';
 import Button from '@/components/ui/Button';
 import Input from '@/components/ui/Input';
 import Card from '@/components/ui/Card';
 import { ClosedNotice, ORDER_CODE_BOX_ID } from '@/components/ShopBanner';
 import { COFFEE_GIFT_AMOUNT } from '@/lib/giving';
 import { validateFullName, MAX_NAME_LENGTH } from '@/lib/profanity';
-import type { ShopSettings, OrderingHours } from '@/types';
+import type { CartState, MenuItem, Modifier, ShopSettings, OrderingHours } from '@/types';
 
 /** Stable handle for the name box, so a validation failure can scroll it back into view. */
 const NAME_INPUT_ID = 'customer-name';
+/** Same, for the card box. */
+const CARD_BOX_ID = 'card-details';
 
 /**
  * The card was charged and the order still didn't save.
@@ -53,8 +51,40 @@ const NAME_INPUT_ID = 'customer-name';
  * ordinary failure puts the buttons back, and putting the buttons back here invites
  * someone whose money has already gone to pay a second time for the same coffee. The
  * only fix is a person at the counter, so the buttons stay down and the screen says so.
+ *
+ * Much rarer than it used to be — the server now makes the order from Stripe's own
+ * webhook too, so a phone that dropped off the wifi mid-payment still gets its order —
+ * but when the server can't confirm it, this is still the only honest screen.
  */
 class ChargedWithoutOrderError extends Error {}
+
+/**
+ * The card box's colours. Stripe draws it in its own iframe, which can't see our CSS
+ * variables, so the theme's current text colours are read off the page and handed to
+ * Stripe as plain values — that's what keeps the card number readable on a dark scheme.
+ * Read when the box is ready (not at first render) so the saved theme has been painted
+ * by then. Nothing here is a hard-coded colour: a variable that can't be read leaves
+ * Stripe's own default in place.
+ */
+const CARD_BASE_STYLE: StripeCardElementOptions['style'] = {
+  base: { fontSize: '16px', fontFamily: 'Nunito, sans-serif' },
+};
+
+function themedCardStyle(): StripeCardElementOptions['style'] {
+  const css = getComputedStyle(document.documentElement);
+  const read = (name: string) => css.getPropertyValue(name).trim() || undefined;
+  const text = read('--color-text');
+  const light = read('--color-text-light');
+  const danger = read('--color-danger');
+  return {
+    base: {
+      ...CARD_BASE_STYLE?.base,
+      ...(text && { color: text, iconColor: text }),
+      ...(light && { '::placeholder': { color: light } }),
+    },
+    ...(danger && { invalid: { color: danger, iconColor: danger } }),
+  };
+}
 
 function CheckoutForm() {
   const router = useRouter();
@@ -77,35 +107,50 @@ function CheckoutForm() {
   const [error, setError] = useState('');
   const [nameError, setNameError] = useState('');
   const [queueWait, setQueueWait] = useState<number | null>(null);
+  /** Stripe's own "is the card box filled in" — checked before the server is even asked. */
+  const [cardComplete, setCardComplete] = useState(false);
+  const [cardError, setCardError] = useState('');
 
   const [settings, setSettings] = useState<ShopSettings>(DEFAULT_SETTINGS);
   const [hours, setHours] = useState<OrderingHours[]>([]);
   const [configLoaded, setConfigLoaded] = useState(false);
-  /** Tags the order with the event running when it was placed, for the dashboard's event reports. */
-  const [activeEventId, setActiveEventId] = useState<string | null>(null);
+
+  // "Text me when it's ready" — shown only when texting is live on the server AND
+  // switched on at /admin/settings. Typing a number is the opt-in; blank means no text.
+  const [smsEnabled, setSmsEnabled] = useState(false);
+  const [textPhone, setTextPhone] = useState('');
+  const [textPhoneError, setTextPhoneError] = useState('');
+  const showTextBox = smsEnabled && settings.sms_enabled;
 
   const status = getShopStatus(settings, hours);
   // Carried over from the menu page in memory — survives the menu → checkout hop, but a
   // page restart wipes it (see access-code.ts), which is what re-asks for the code.
   const [unlock, setUnlock] = useState<AccessUnlock | null>(() => getActiveUnlock());
-  const isFreeOrder = cart.total === 0;
+  const isFreeOrder = cart.total_cents === 0;
   const cartItemCount = cart.items.reduce((sum, item) => sum + item.quantity, 0);
 
   useEffect(() => {
+    let cancelled = false;
+
     async function load() {
-      const [config, { data: activeOrders }, { data: activeEvent }] = await Promise.all([
+      const [config, { data: activeOrders }, pricing] = await Promise.all([
         fetchShopConfig(),
         supabase
           .from('orders')
           .select('id')
           .in('status', ['pending', 'in_progress'])
           .is('archived_at', null),
-        supabase.from('events').select('id').eq('is_active', true).limit(1).maybeSingle(),
+        fetchEventPricing(),
       ]);
+      if (cancelled) return;
 
+      // Re-price the cart under the event running NOW, not the one that was running
+      // when the drinks went in. A cart built at a free event that has since ended
+      // would otherwise read $0 here — the server would then refuse it as a price
+      // change, which is correct but a worse first impression than the right number.
+      cartStore.setPricing(pricing);
       setSettings(config.settings);
       setHours(config.hours);
-      setActiveEventId(activeEvent?.id ?? null);
       setConfigLoaded(true);
 
       if (!activeOrders || activeOrders.length === 0) {
@@ -118,9 +163,25 @@ function CheckoutForm() {
         .select('quantity')
         .in('order_id', activeOrders.map((o) => o.id));
 
-      setQueueWait(items?.reduce((sum, i) => sum + i.quantity, 0) ?? 0);
+      if (!cancelled) setQueueWait(items?.reduce((sum, i) => sum + i.quantity, 0) ?? 0);
     }
     load();
+
+    fetchSmsEnabled().then((on) => {
+      if (!cancelled) setSmsEnabled(on);
+    });
+
+    // An event switched on or off while this page is open re-prices the total on screen.
+    // A charge already in flight is unaffected: placeOrder works from its own copy.
+    const stopEventPricing = subscribeEventPricing(async () => {
+      const pricing = await fetchEventPricing();
+      if (!cancelled) cartStore.setPricing(pricing);
+    }, 'checkout-event-pricing');
+
+    return () => {
+      cancelled = true;
+      stopEventPricing();
+    };
   }, []);
 
   // Turning coupons off at /admin/settings only hides the empty code box. A code that's
@@ -163,12 +224,12 @@ function CheckoutForm() {
    * One tap, one order. This is the guard; placeOrder() below is the work.
    *
    * `processing` alone was never enough. It is React state, so it disables the buttons a
-   * render later — and placeOrder awaits the shop config, the access code and the spam
-   * count before it ever reaches that point. On church wifi that is a second or more in
-   * which both buttons are still live, so a customer who tapped three times because
-   * nothing appeared to happen placed three separate orders, each a real charge and a
-   * real card on the barista board. The ref is written inside the same tap, and is what
-   * actually makes the second tap a no-op.
+   * render later — and placeOrder awaits the shop config, the access code and the server
+   * before it ever reaches that point. On church wifi that is a second or more in which
+   * both buttons are still live, so a customer who tapped three times because nothing
+   * appeared to happen placed three separate orders, each a real charge and a real card
+   * on the barista board. The ref is written inside the same tap, and is what actually
+   * makes the second tap a no-op.
    *
    * On the success path the lock is deliberately NOT released: placeOrder has already
    * called router.push(), and re-enabling a live "Place Order" button behind a route
@@ -180,7 +241,7 @@ function CheckoutForm() {
     await submitLock.run(async (): Promise<SubmitOutcome> => {
       setProcessing(true);
       try {
-        // True once the order is in the database and the browser is navigating away.
+        // True once the order exists and the browser is navigating away.
         if (await placeOrder(give)) return 'finished';
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Something went wrong');
@@ -192,64 +253,76 @@ function CheckoutForm() {
         }
       }
       // A correctable stop — a name needing a last initial, a declined card, the shop
-      // having closed. Nothing irreversible happened, so the buttons come back.
+      // having closed, a price that changed. Nothing was charged, so the buttons come back.
       setProcessing(false);
       return 'try-again';
     });
   }
 
   /**
-   * Places the order. Returns true once it is in the database and the browser is
-   * navigating away — handleSubmit above reads that to decide whether the buttons come
-   * back. Never call this directly: the guard is what keeps one tap to one order.
+   * Places the order. Returns true once it exists and the browser is navigating away —
+   * handleSubmit above reads that to decide whether the buttons come back. Returns
+   * false for every correctable stop (nothing was charged). Throws
+   * ChargedWithoutOrderError when money moved and no order could be confirmed. Never
+   * call this directly: the guard is what keeps one tap to one order.
+   *
+   * THE SERVER DECIDES THE PRICE AND MAKES THE ORDER (src/lib/order-contract.ts). This
+   * page says which drinks, which code, and what total it showed; the server prices it
+   * from the database, and either places it at once (free) or hands back a Stripe
+   * payment for exactly its own total. The order is written only after Stripe confirms
+   * the money moved — by completeOrder() below, or by Stripe's webhook if this phone
+   * drops off the wifi first. Everything this page used to do after the charge (drink
+   * rows, item count, code uses, inventory) happens on the server in one transaction.
    *
    * `give` is which of the two Place Order buttons was tapped — it does NOT change what
    * the card is charged. The $3 goes to Pushpay, not Stripe, so Stripe only ever sees the
-   * drinks and `tip_amount` is always 0.
+   * drinks and the donation is always 0.
    *
    * The order is placed FIRST and the Pushpay handoff happens after, on the confirmation
    * screen. That ordering is the whole design: Pushpay can only take money on its own
    * site, it refuses to be framed, and `rbu` (its return button) is off on this merchant,
-   * so anyone sent there is gone. Once the order is in the database that costs nothing —
-   * sending them there *before* placing it is what used to lose the coffee order.
+   * so anyone sent there is gone. Once the order exists that costs nothing — sending
+   * them there *before* placing it is what used to lose the coffee order.
    */
   async function placeOrder(give: boolean): Promise<boolean> {
     // Nothing is ever added to the card payment here; see above.
     cartStore.setDonation(0);
-    // A copy, not the store's own object: `getState()` returns the live mutable state, and
-    // this function is long — it awaits Stripe and several inserts. Anything that touched
-    // the cart meanwhile would otherwise change the totals underneath a charge in flight.
-    const cart = { ...cartStore.getState() };
-    const isFreeOrder = cart.total === 0;
+    // A copy, not the store's own object. This function is long — it awaits the server
+    // and Stripe — and the cart can be re-priced underneath it (an event switching on),
+    // so the request, the expected total and the wait are all read from this one moment.
+    const cart: CartState = { ...cartStore.getState() };
+    const needsCard = cart.total_cents > 0;
 
-    // This name goes up on the lobby TV, so it has to pass before we take money.
+    // This name goes up on the lobby TV, so it has to pass before we take money. The
+    // server checks it again; this is here so the answer is instant.
     const nameCheck = validateFullName(cart.customer_name);
     if (!nameCheck.ok) {
-      const message = nameCheck.error ?? 'Please enter a valid name';
-      setNameError(message);
-      // Shown at the button as well as at the field, and the field is scrolled back into
-      // view. The name box is at the top of a long phone page and the buttons are at the
-      // bottom: an error that only appears up there reads as "the button did nothing",
-      // which is exactly how someone ends up tapping Place Order over and over.
-      setError(message);
-      document.getElementById(NAME_INPUT_ID)?.scrollIntoView({ block: 'center' });
+      showNameError(nameCheck.error ?? 'Please enter a valid name');
       return false;
     }
     setNameError('');
 
-    // Re-check against the live schedule — the shop may have closed while this page sat open.
-    // If closed, an access code can still let this order through, but only after we
-    // re-verify it against the DB so a code disabled mid-service can't slip past.
+    // A mistyped number must be fixed before anything costs money — after the charge
+    // there is no screen left to fix it on.
+    const wantsText = showTextBox && wantsReadyText(textPhone);
+    if (wantsText) {
+      const problem = phoneError(textPhone);
+      if (problem) {
+        showPhoneError(problem);
+        return false;
+      }
+    }
+    setTextPhoneError('');
+
+    // Fast, friendly feedback only — the server re-checks every one of these, and it is
+    // the one that counts. Re-checked against the live schedule because the shop may
+    // have closed while this page sat open.
     const freshConfig = await fetchShopConfig();
     const freshStatus = getShopStatus(freshConfig.settings, freshConfig.hours);
 
-    // A lock beats everything, including a code entered before the lock went on. This is
-    // the last gate before money moves, so it's checked here as well as on the page.
+    // A lock beats everything, including a code entered before the lock went on.
     if (freshStatus.isLocked) {
-      clearActiveUnlock();
-      setUnlock(null);
-      setSettings(freshConfig.settings);
-      setHours(freshConfig.hours);
+      forgetUnlock(freshConfig);
       setError('Ordering has been closed — your order was not placed.');
       return false;
     }
@@ -258,10 +331,7 @@ function CheckoutForm() {
       const active = getActiveUnlock();
       const stillValid = active ? await verifyAccessCode(active.code) : null;
       if (!stillValid) {
-        clearActiveUnlock();
-        setUnlock(null);
-        setSettings(freshConfig.settings);
-        setHours(freshConfig.hours);
+        forgetUnlock(freshConfig);
         setError('Ordering just closed — your order was not placed.');
         return false;
       }
@@ -282,241 +352,236 @@ function CheckoutForm() {
       }
     }
 
-    // Spam limit, checked BEFORE the card is charged. The database trigger is what
-    // actually enforces it (see src/lib/rate-limit.ts), but it fires on the insert —
-    // which happens after Stripe has taken the money. Being refused at that point would
-    // leave a charged customer with no order, so the count is read here first.
-    const spamBlock = await checkSpamLimit(cart.customer_name);
-    if (spamBlock) {
-      setError(spamBlock);
-      return false;
+    // Stripe's own check on the card box, before the server is asked to set up a
+    // payment. Saves a round trip, and stops a half-typed card counting toward the
+    // server's limit on payment attempts.
+    if (needsCard) {
+      if (!stripe || !elements?.getElement(CardElement)) {
+        setError('The card form is still loading — give it a moment and try again.');
+        return false;
+      }
+      if (!cardComplete) {
+        const message = cardError || 'Please fill in your card number, expiry date, CVC and ZIP.';
+        setError(message);
+        document.getElementById(CARD_BOX_ID)?.scrollIntoView({ block: 'center' });
+        return false;
+      }
     }
 
     setError('');
 
-    try {
-      const orderItems = cart.items.map((item) => ({
+    const result = await prepareOrder({
+      kind: 'cart',
+      source: 'mobile',
+      customer_name: cart.customer_name.trim(),
+      lines: cart.items.map((item) => ({
         menu_item_id: item.menu_item.id,
-        name: item.menu_item.name,
+        // Locked "Included" add-ins are in selected_modifiers too — the sheet seeds them.
+        modifier_ids: item.selected_modifiers.map((m) => m.id),
         quantity: item.quantity,
-        item_price: item.item_total / item.quantity,
         special_instructions: item.special_instructions || null,
-        modifiers: item.selected_modifiers.map((m) => ({
-          modifier_id: m.id,
-          price_adjustment: m.price_adjustment,
-        })),
-      }));
+      })),
+      coupon_code: cart.coupon?.code ?? null,
+      unlock_code: getActiveUnlock()?.code ?? null,
+      giving_intent: give,
+      device_id: getDeviceId(),
+      time_zone: browserTimeZone(),
+      expected_total_cents: cart.total_cents,
+      // The raw typed number — the server normalises it again before it's used.
+      sms_phone: wantsText ? textPhone.trim() : null,
+    });
 
-      let stripePaymentId: string | null = null;
+    switch (result.status) {
+      case 'placed':
+        // $0 — a free event, a 100% code. Nothing to charge; it's on the board already.
+        return finish(result.order_id, cart, give);
 
-      if (!isFreeOrder) {
-        const res = await fetch('/api/checkout', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ amount: Math.round(cart.total * 100) }),
-        });
+      case 'payment_required':
+        return payThenComplete(result.client_secret, result.checkout_id, cart, give);
 
-        if (!res.ok) throw new Error('Failed to create payment');
+      case 'price_changed':
+        // An admin changed something in the minute since this page loaded. Nothing was
+        // charged. Re-price the cart so the screen shows the real total, and let them
+        // tap again having seen it — the server's message names the new amount.
+        await refreshPrices(cart);
+        setError(result.message);
+        return false;
 
-        const { clientSecret } = await res.json();
-
-        if (!stripe || !elements) throw new Error('Stripe not loaded');
-
-        const cardElement = elements.getElement(CardElement);
-        if (!cardElement) throw new Error('Card element not found');
-
-        const { error: stripeError, paymentIntent } = await stripe.confirmCardPayment(clientSecret, {
-          payment_method: { card: cardElement },
-        });
-
-        if (stripeError) throw new Error(stripeError.message);
-
-        stripePaymentId = paymentIntent?.id || null;
-      }
-
-      const orderRow = {
-        customer_name: cart.customer_name.trim(),
-        status: 'pending',
-        subtotal: cart.subtotal,
-        discount_amount: cart.discount_amount,
-        tip_amount: cart.donation_amount,
-        total: cart.total,
-        payment_status: isFreeOrder ? 'free' : 'paid',
-        stripe_payment_id: stripePaymentId,
-        coupon_id: cart.coupon?.id || null,
-        order_source: 'mobile',
-        event_id: activeEventId,
-        device_id: getDeviceId(),
-        // Priority comes from either code: the one in the code box, or the one that
-        // opened the shop. Only sent when true, so a shop without supabase-codes.sql
-        // never pays a retry for it.
-        ...((cart.coupon?.is_priority || getActiveUnlock()?.isPriority) && { is_priority: true }),
-      };
-
-      // `giving_intent` is which button they tapped, and it is the *choice*, not the
-      // money — Pushpay never tells us whether the $3 arrived (see src/lib/giving.ts).
-      //
-      // It, `device_id` and `event_id` all come from migrations a shop may not have run,
-      // and by this line the card has already been charged. insertOrderRow() drops
-      // whichever of the three this database turns out not to have and inserts the rest
-      // — a rejected insert inserts nothing, so the retry can't double-order. A missing
-      // metric column must never be what loses somebody their coffee.
-      const { data: order, error: orderError } = await insertOrderRow<{ id: string }>({
-        ...orderRow,
-        giving_intent: give,
-      });
-
-      // The trigger can still refuse this if two tabs were submitted together and raced
-      // past the pre-check above. Its Postgres error must never reach the screen raw —
-      // and if the card was already charged, saying so is the only honest thing to do.
-      if (orderError || !order) {
-        const reason = isSpamLimitError(orderError)
-          ? spamBlockMessage(await fetchSpamSettings())
-          : orderInsertError(orderError);
-
-        if (stripePaymentId) {
-          throw new ChargedWithoutOrderError(
-            `${reason} Your card WAS charged $${cart.total.toFixed(2)} — please show this screen ` +
-              'to the barista at the counter. Do not pay again.',
-          );
-        }
-        throw new Error(reason);
-      }
-
-      // Safely in the database — from here the live board can pin it to the top of
-      // this phone's screen. Nothing else knows which order is theirs.
-      rememberMyOrder(order.id);
-
-      // Drinks go in one at a time, and a failure here used to be swallowed: the order
-      // was paid for and on the board, just short a drink, with nothing anywhere saying
-      // so. Count what actually landed instead.
-      const missed: string[] = [];
-
-      for (const item of orderItems) {
-        const { data: orderItem, error: itemError } = await supabase
-          .from('order_items')
-          .insert({
-            order_id: order.id,
-            menu_item_id: item.menu_item_id,
-            quantity: item.quantity,
-            item_price: item.item_price,
-            special_instructions: item.special_instructions,
-          })
-          .select()
-          .single();
-
-        if (itemError || !orderItem) {
-          missed.push(item.name);
-          continue;
-        }
-
-        if (item.modifiers.length > 0) {
-          const { error: modError } = await supabase.from('order_item_modifiers').insert(
-            item.modifiers.map((m) => ({
-              order_item_id: orderItem.id,
-              modifier_id: m.modifier_id,
-              price_adjustment: m.price_adjustment,
-            }))
-          );
-          // The drink is on the board but its add-ins aren't — an oat-milk latte that
-          // reads as a plain latte. Worth the barista's attention, not a lost order.
-          if (modError) missed.push(`${item.name} (add-ins)`);
-        }
-      }
-
-      // The COUNT THAT LANDED, not the count we meant to insert. The print agent waits
-      // for this many drink rows before it prints, so claiming a drink that never
-      // arrived leaves the whole order's labels stuck behind a cup that isn't coming.
-      await markOrderItemsComplete(order.id, orderItems.length - missed.length);
-
-      // Red card on the barista board, with what's missing on it. Best-effort — the
-      // order is already paid for, so a shop without the issues migration just doesn't
-      // get the red.
-      if (missed.length > 0) {
-        await flagOrderIssue(
-          order.id,
-          `Missing item — did not save: ${missed.join(', ')}. Check with the customer.`,
-        );
-      }
-
-      // Who used which code — the record /admin/coupons searches. Also what counts the
-      // use toward a code's max uses.
-      await recordCodeUses({
-        orderId: order.id,
-        customerName: cart.customer_name,
-        source: 'mobile',
-        coupon: cart.coupon,
-        unlock: getActiveUnlock(),
-        shopClosed: !freshStatus.isOpen,
-        discountAmount: cart.discount_amount,
-      });
-
-      // Deduct inventory
-      for (const item of cart.items) {
-        const { data: itemIngredients } = await supabase
-          .from('item_ingredients')
-          .select('*, inventory_item:inventory_items(*)')
-          .eq('menu_item_id', item.menu_item.id);
-
-        if (itemIngredients) {
-          for (const ingredient of itemIngredients) {
-            const amount = ingredient.quantity_used * item.quantity;
-            await supabase
-              .from('inventory_items')
-              .update({ current_stock: ingredient.inventory_item.current_stock - amount })
-              .eq('id', ingredient.inventory_item_id);
-
-            await supabase.from('inventory_log').insert({
-              inventory_item_id: ingredient.inventory_item_id,
-              change_amount: -amount,
-              reason: 'order',
-              order_id: order.id,
-            });
-          }
-        }
-
-        for (const mod of item.selected_modifiers) {
-          const { data: modIngredients } = await supabase
-            .from('item_ingredients')
-            .select('*, inventory_item:inventory_items(*)')
-            .eq('modifier_id', mod.id);
-
-          if (modIngredients) {
-            for (const ingredient of modIngredients) {
-              const amount = ingredient.quantity_used * item.quantity;
-              await supabase
-                .from('inventory_items')
-                .update({ current_stock: ingredient.inventory_item.current_stock - amount })
-                .eq('id', ingredient.inventory_item_id);
-
-              await supabase.from('inventory_log').insert({
-                inventory_item_id: ingredient.inventory_item_id,
-                change_amount: -amount,
-                reason: 'order',
-                order_id: order.id,
-              });
-            }
-          }
-        }
-      }
-
-      const customerName = cart.customer_name.trim();
-      cartStore.clear();
-      const estimatedWait = queueWait !== null ? queueWait + cartItemCount : null;
-      const waitParam = estimatedWait !== null ? `&wait=${estimatedWait}` : '';
-      const giveParam = give ? '&give=1' : '';
-      router.push(
-        `/checkout/confirmation?name=${encodeURIComponent(customerName)}${waitParam}${giveParam}`,
-      );
-      return true;
-    } catch (err) {
-      // Re-thrown so handleSubmit — which owns the buttons — is the single place that
-      // decides whether this tap is finished with them.
-      throw err instanceof Error ? err : new Error('Something went wrong');
+      case 'error':
+        await handleServerError(result, cart);
+        return false;
     }
   }
 
+  /**
+   * Card → Stripe → order. The card number goes from Stripe's own box to Stripe; it
+   * never touches this site or our server.
+   */
+  async function payThenComplete(
+    clientSecret: string,
+    checkoutId: string,
+    cart: CartState,
+    give: boolean,
+  ): Promise<boolean> {
+    const card = elements?.getElement(CardElement);
+    if (!stripe || !card) {
+      setError('The card form didn’t load — refresh the page and try again. You have not been charged.');
+      return false;
+    }
+
+    try {
+      const { error: stripeError, paymentIntent } = await stripe.confirmCardPayment(clientSecret, {
+        payment_method: { card },
+      });
+      if (stripeError) {
+        // Stripe can report an error about a payment that nevertheless went through
+        // (e.g. confirming twice). Only a payment that did NOT go through is a retry.
+        const piStatus = stripeError.payment_intent?.status;
+        if (piStatus !== 'succeeded' && piStatus !== 'processing') {
+          setError(stripeError.message ?? 'Your card was not charged. Please check the details and try again.');
+          return false;
+        }
+      } else if (paymentIntent?.status !== 'succeeded' && paymentIntent?.status !== 'processing') {
+        setError('The payment didn’t go through — you have not been charged. Please try again.');
+        return false;
+      }
+    } catch {
+      // Stripe.js itself failed (the wifi dropped mid-request). We don't know whether the
+      // money moved, so don't guess either way: fall through and ask the server, which
+      // asks Stripe. It answers not_paid (safe to retry) or makes the order.
+    }
+
+    const done = await completeOrder(checkoutId);
+    if (done.status === 'placed') return finish(done.order_id, cart, give);
+    if (done.status === 'not_paid') {
+      setError(done.message);
+      return false;
+    }
+    // 'charged_without_order' — or 'pending', which completeOrder() never returns (it
+    // polls, and turns a payment it can't confirm into charged_without_order). Either
+    // way money may have moved: the buttons stay down for good.
+    throw new ChargedWithoutOrderError(
+      'message' in done
+        ? done.message
+        : 'Your payment went through and your order is still being saved. Please show this screen to the barista — do not pay again.',
+    );
+  }
+
+  /** The order exists. Remember it on this phone, empty the cart, go to the confirmation. */
+  function finish(orderId: string, cart: CartState, give: boolean): true {
+    // The live board pins this to the top of this phone's screen. Nothing else knows
+    // which order is theirs.
+    rememberMyOrder(orderId);
+
+    const customerName = cart.customer_name.trim();
+    const drinks = cart.items.reduce((sum, item) => sum + item.quantity, 0);
+    cartStore.clear();
+    const estimatedWait = queueWait !== null ? queueWait + drinks : null;
+    const waitParam = estimatedWait !== null ? `&wait=${estimatedWait}` : '';
+    const giveParam = give ? '&give=1' : '';
+    router.push(
+      `/checkout/confirmation?name=${encodeURIComponent(customerName)}${waitParam}${giveParam}`,
+    );
+    return true;
+  }
+
+  /**
+   * The server said no. Every one of these is a correctable stop with nothing charged;
+   * the job here is to put the message where the problem is.
+   */
+  async function handleServerError(
+    result: { code: string; message: string; field?: 'name' | 'code' | 'phone' },
+    cart: CartState,
+  ) {
+    if (result.field === 'name' || result.code === 'name') {
+      showNameError(result.message);
+      return;
+    }
+    if (result.field === 'phone') {
+      showPhoneError(result.message);
+      return;
+    }
+    if (result.field === 'code' || result.code === 'code') {
+      await recheckCodes(cart);
+    } else if (result.code === 'closed' || result.code === 'locked') {
+      // The shop closed or locked since this page loaded: whatever unlock this phone
+      // holds didn't get the order through, so forget it and show the closed notice.
+      forgetUnlock(await fetchShopConfig());
+    }
+    setError(result.message);
+  }
+
+  /**
+   * The server refused a code. Work out which one — the discount code in the box, or the
+   * code that opened ordering — by asking about each again, and take out whichever no
+   * longer works, so the next tap isn't refused for the same reason.
+   */
+  async function recheckCodes(cart: CartState) {
+    if (cart.coupon) {
+      const check = await lookupCode(cart.coupon.code);
+      if (!check.ok) {
+        cartStore.removeCoupon();
+        setCouponError(check.error);
+      }
+    }
+    const active = getActiveUnlock();
+    if (active && active.code !== cart.coupon?.code && !(await verifyAccessCode(active.code))) {
+      clearActiveUnlock();
+      setUnlock(null);
+    }
+  }
+
+  /** Fresh prices for the drinks in the cart and the running event — after price_changed. */
+  async function refreshPrices(cart: CartState) {
+    const itemIds = [...new Set(cart.items.map((i) => i.menu_item.id))];
+    const modIds = [...new Set(cart.items.flatMap((i) => i.selected_modifiers.map((m) => m.id)))];
+    const [pricing, items, mods] = await Promise.all([
+      fetchEventPricing(),
+      supabase.from('menu_items').select('*').in('id', itemIds),
+      modIds.length > 0
+        ? supabase.from('modifiers').select('*').in('id', modIds)
+        : Promise.resolve({ data: [] as Modifier[] }),
+    ]);
+    cartStore.setPricing(pricing);
+    cartStore.refreshCatalog((items.data ?? []) as MenuItem[], (mods.data ?? []) as Modifier[]);
+  }
+
+  /** A lock, or a code that stopped working: drop the unlock and show the closed notice. */
+  function forgetUnlock(config: { settings: ShopSettings; hours: OrderingHours[] }) {
+    clearActiveUnlock();
+    setUnlock(null);
+    setSettings(config.settings);
+    setHours(config.hours);
+  }
+
+  /**
+   * Shown at the button as well as at the field, and the field is scrolled back into
+   * view. The name box is at the top of a long phone page and the buttons are at the
+   * bottom: an error that only appears up there reads as "the button did nothing",
+   * which is exactly how someone ends up tapping Place Order over and over.
+   */
+  function showNameError(message: string) {
+    setNameError(message);
+    setError(message);
+    document.getElementById(NAME_INPUT_ID)?.scrollIntoView({ block: 'center' });
+  }
+
+  /** Same reasoning as showNameError, for the "text me" box. */
+  function showPhoneError(message: string) {
+    setTextPhoneError(message);
+    setError(message);
+    document.getElementById(READY_TEXT_PHONE_ID)?.scrollIntoView({ block: 'center' });
+  }
+
   const orderingClosed = configLoaded && !canOrderNow(status, !!unlock);
+  // The card box stays mounted while a payment is in flight even if the total drops to
+  // $0 underneath it (an event switching on mid-tap) — unmounting it would destroy the
+  // very element Stripe is confirming with.
+  const showCard =
+    !chargedWithoutOrder &&
+    !orderingClosed &&
+    cart.items.length > 0 &&
+    (!isFreeOrder || (processing && cardComplete));
 
   return (
     <div className="min-h-screen bg-bg">
@@ -583,6 +648,19 @@ function CheckoutForm() {
             </p>
           </Card>
 
+          {showTextBox && (
+            <Card>
+              <ReadyTextOptIn
+                phone={textPhone}
+                onPhoneChange={(v) => {
+                  setTextPhone(v);
+                  if (textPhoneError) setTextPhoneError('');
+                }}
+                error={textPhoneError}
+              />
+            </Card>
+          )}
+
           {/* The order is reviewed here and nowhere else. The menu page used to open a
               cart drawer first — a whole screen showing this same list — so this list has
               to be editable, or removing a mis-tapped drink would mean starting over. */}
@@ -623,7 +701,7 @@ function CheckoutForm() {
                         )}
                       </div>
                       <span className="shrink-0 font-accent text-sm font-semibold">
-                        {item.item_total === 0 ? 'Free' : `$${item.item_total.toFixed(2)}`}
+                        {formatCents((item.unit_cents ?? 0) * item.quantity, 'Free')}
                       </span>
                     </div>
 
@@ -696,6 +774,7 @@ function CheckoutForm() {
                   onChange={(e) => {
                     setCouponCode(e.target.value.toUpperCase());
                     setCouponNote('');
+                    if (couponError) setCouponError('');
                   }}
                   error={couponError}
                 />
@@ -714,27 +793,50 @@ function CheckoutForm() {
           </Card>
           )}
 
+          {/* Stripe's own box, in Stripe's own iframe — the card number goes straight to
+              Stripe and never passes through this site or our server. */}
+          {showCard && (
+            <Card>
+              <h3 className="mb-3 font-heading font-bold text-text-dark">Payment</h3>
+              <div
+                id={CARD_BOX_ID}
+                className="rounded-xl border border-gray-200 p-3 transition-colors focus-within:border-primary"
+              >
+                <CardElement
+                  options={{ style: CARD_BASE_STYLE }}
+                  onReady={(el) => el.update({ style: themedCardStyle() })}
+                  onChange={(e) => {
+                    setCardComplete(e.complete);
+                    setCardError(e.error?.message ?? '');
+                    if (error && !e.error) setError('');
+                  }}
+                />
+              </div>
+              {cardError && <p className="mt-2 font-body text-sm text-danger">{cardError}</p>}
+            </Card>
+          )}
+
           <Card>
             <div className="space-y-2">
               <div className="flex justify-between text-sm">
                 <span className="text-text-light">Subtotal</span>
-                <span className="font-accent">${cart.subtotal.toFixed(2)}</span>
+                <span className="font-accent">{formatCents(cart.subtotal_cents)}</span>
               </div>
-              {cart.discount_amount > 0 && (
+              {cart.discount_cents > 0 && (
                 <div className="flex justify-between text-sm text-success">
                   <span>Discount</span>
-                  <span className="font-accent">-${cart.discount_amount.toFixed(2)}</span>
+                  <span className="font-accent">-{formatCents(cart.discount_cents)}</span>
                 </div>
               )}
-              {cart.donation_amount > 0 && (
+              {cart.donation_cents > 0 && (
                 <div className="flex justify-between text-sm">
                   <span className="text-text-light">Coffee &amp; Tea</span>
-                  <span className="font-accent">${cart.donation_amount.toFixed(2)}</span>
+                  <span className="font-accent">{formatCents(cart.donation_cents)}</span>
                 </div>
               )}
               <div className="flex justify-between border-t border-gray-100 pt-2 font-heading text-lg font-bold">
                 <span>Total</span>
-                <span>{isFreeOrder ? 'Free' : `$${cart.total.toFixed(2)}`}</span>
+                <span>{formatCents(cart.total_cents, 'Free')}</span>
               </div>
             </div>
           </Card>
@@ -804,7 +906,7 @@ function CheckoutForm() {
               >
                 {processing
                   ? 'Placing your order...'
-                  : `\u2615 Place Order & Give $${COFFEE_GIFT_AMOUNT}`}
+                  : `☕ Place Order & Give $${COFFEE_GIFT_AMOUNT}`}
               </Button>
 
               <Button
@@ -814,14 +916,20 @@ function CheckoutForm() {
                 disabled={processing || cart.items.length === 0}
                 onClick={() => handleSubmit(null, false)}
               >
-                {processing ? 'Placing your order...' : 'Place Order \u2014 No Donation'}
+                {processing ? 'Placing your order...' : 'Place Order — No Donation'}
               </Button>
 
               <p className="text-center font-body text-xs text-text-light">
                 {isFreeOrder
                   ? `Your drinks are free either way. The $${COFFEE_GIFT_AMOUNT} goes to the Coffee & Tea Ministry through Pushpay, on the next screen.`
-                  : `Your card is charged $${cart.total.toFixed(2)} for the drinks either way. The $${COFFEE_GIFT_AMOUNT} goes to the Coffee & Tea Ministry through Pushpay, on the next screen.`}
+                  : `Your card is charged ${formatCents(cart.total_cents)} for the drinks either way. The $${COFFEE_GIFT_AMOUNT} goes to the Coffee & Tea Ministry through Pushpay, on the next screen.`}
               </p>
+              {!isFreeOrder && (
+                <p className="text-center font-body text-xs text-text-light">
+                  🔒 Card payments are processed securely by Stripe — we never see your card
+                  number.
+                </p>
+              )}
             </div>
           )}
 

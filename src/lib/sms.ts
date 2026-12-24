@@ -1,16 +1,32 @@
 /**
  * "Text me when my order is ready" — the parts both the browser and the server need.
  *
- * How it fits together:
+ * Nothing in here touches a secret or the database. The server half (who may be texted,
+ * when, and the actual send) is src/lib/server/sms.ts and src/lib/telnyx.ts, both
+ * `server-only`.
  *
- *   1. /checkout or /tablet: the customer ticks the box and types a number. After the
- *      order row is in, `subscribeToReadyText()` posts it to /api/sms/subscribe, which
- *      stores it in `order_sms` — a table the public anon key cannot read (see
- *      supabase-sms-notifications.sql for why it isn't on `orders`).
+ * How it fits together (build 2.1):
+ *
+ *   1. /checkout or /tablet: the customer types a number into the optional box. The page
+ *      sends it along WITH THE ORDER as `sms_phone` (see order-contract.ts). The server
+ *      creates the order and then, in the same request, calls `attachReadyText()`, which
+ *      stores the number in `order_sms` — a table the public anon key cannot read or
+ *      write (see supabase-sms-notifications.sql for why it isn't on `orders`).
+ *
+ *      There used to be a POST /api/sms/subscribe that took ANY order id and ANY number
+ *      from the browser. Order ids are public (the lobby TV reads them), so anybody could
+ *      point any order's text at any phone. It is gone on purpose — don't bring it back.
+ *      The number now only ever reaches `order_sms` from the server that made the order.
+ *
  *   2. /barista: when a card moves Making → Ready, `notifyOrderReady()` posts the order
  *      id to /api/sms/order-ready. The server checks the order really is Ready, claims
  *      the row so two barista screens can't both send, and sends one text via Telnyx.
- *   3. The number is wiped once the text has gone.
+ *   3. The number is wiped once the text has gone, and in any case after a day.
+ *
+ * Texting is OFF until three things are all true: the server switch (SMS_ENABLED=true
+ * plus the Telnyx keys — `smsLive()`), the shop's own toggle (shop_settings.sms_enabled,
+ * at /admin/settings), and US carrier registration actually being approved. See
+ * SMS-SETUP.md.
  *
  * Every call here is best-effort. A text is a convenience; nothing about placing or
  * making an order may ever wait on it or fail because of it.
@@ -69,7 +85,71 @@ export function readyMessage(customerName: string): string {
   return `${SMS_PROGRAM_NAME}: ${greeting} order is ready at the coffee bar! Reply STOP to opt out.`;
 }
 
-/** Is texting switched on (Telnyx keys present on the server)? False on any failure. */
+/**
+ * A phone number fit for a log line or an on-screen error: every digit but the last two
+ * becomes `*`. "+13128675309" → "+*********09".
+ *
+ * Server logs on Netlify are readable by anyone with access to the site's dashboard, and
+ * the barista board shows the error text to whoever is standing at it. Neither needs the
+ * number — the last two digits are enough to tell "was it the right phone?" apart.
+ */
+export function maskPhone(phone: string): string {
+  // A digit is masked when at least two more digits follow it, wherever the separators are.
+  return (phone ?? '').replace(/\d(?=(?:\D*\d){2})/g, '*');
+}
+
+/**
+ * Masks every phone-looking run of digits inside free text — Telnyx's own error messages
+ * quote the number back ("+13128675309 is not a valid mobile number"), and those messages
+ * go to the server log, to `order_sms.last_error` and to the barista's screen.
+ *
+ * Anything with 7+ digits counts. Over-masking an error code costs nothing; leaking a
+ * number breaks the promise on /text-messages.
+ */
+export function redactPhones(text: string): string {
+  return (text ?? '').replace(/\+?\d[\d\s().-]{5,}\d/g, (run) =>
+    run.replace(/\D/g, '').length >= 7 ? maskPhone(run) : run,
+  );
+}
+
+/**
+ * The per-number daily cap's key: an HMAC-SHA256 of the E.164 number, as 64 hex chars,
+ * or null when the input isn't a US number at all.
+ *
+ * Why a hash and not the number: the cap has to remember a number for 24 hours AFTER the
+ * text has gone, and the promise on /text-messages is that the number itself is deleted
+ * once the text is sent. A keyed hash can answer "have we seen this phone today?" without
+ * being the phone. The key matters: there are only ten billion US numbers, so a plain
+ * SHA-256 could be reversed by trying them all; with a secret key (SESSION_SIGNING_KEY on
+ * the server) it can't.
+ *
+ * The input is normalised first, so "(312) 867-5309" and "+1 312 867 5309" are the same
+ * phone — otherwise a stranger could dodge the cap by typing the number differently.
+ *
+ * Uses Web Crypto (global in Node 18+ and in browsers), which keeps this file free of
+ * Node imports so the browser bundle that also uses it doesn't break. Only the server
+ * ever calls it.
+ */
+export async function smsPhoneHash(phone: string, key: string): Promise<string | null> {
+  const e164 = normalizeUsPhone(phone);
+  if (!e164) return null;
+  const enc = new TextEncoder();
+  const cryptoKey = await globalThis.crypto.subtle.importKey(
+    'raw',
+    enc.encode(key || 'lotg-coffee-sms'),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign'],
+  );
+  const sig = await globalThis.crypto.subtle.sign('HMAC', cryptoKey, enc.encode(e164));
+  return Array.from(new Uint8Array(sig), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Is texting switched on at the SERVER (SMS_ENABLED=true and the Telnyx keys set)? False
+ * on any failure. Pages must ALSO check `settings.sms_enabled` — this is only the half the
+ * browser can't see for itself.
+ */
 export async function fetchSmsEnabled(): Promise<boolean> {
   try {
     const res = await fetch('/api/sms', { cache: 'no-store' });
@@ -78,25 +158,6 @@ export async function fetchSmsEnabled(): Promise<boolean> {
     return body?.enabled === true;
   } catch {
     return false;
-  }
-}
-
-/**
- * Store the number against a just-placed order. Never throws — returns an error message
- * for the console, because by the time this runs the order is already placed and paid.
- */
-export async function subscribeToReadyText(orderId: string, phone: string): Promise<string | null> {
-  try {
-    const res = await fetch('/api/sms/subscribe', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ orderId, phone }),
-    });
-    if (res.ok) return null;
-    const body = await res.json().catch(() => null);
-    return body?.error ?? `Could not save the number (${res.status})`;
-  } catch (err) {
-    return err instanceof Error ? err.message : 'Could not save the number';
   }
 }
 
