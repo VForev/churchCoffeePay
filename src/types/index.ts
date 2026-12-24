@@ -1,3 +1,5 @@
+import type { FreeReason, PricingMode } from '@/lib/pricing';
+
 export interface Category {
   id: string;
   name: string;
@@ -86,6 +88,13 @@ export interface ShopSettings {
   spam_limit_enabled: boolean;
   spam_max_orders: number;
   spam_window_minutes: number;
+  /**
+   * "Text me when it's ready" (Telnyx). Off by default, and the box only appears when
+   * the server is ALSO switched on (SMS_ENABLED=true plus the Telnyx keys) — so a
+   * shop can't start texting by ticking a box before carrier registration is done.
+   * Added by supabase-sms-notifications.sql.
+   */
+  sms_enabled: boolean;
 }
 
 /**
@@ -186,6 +195,27 @@ export interface Order {
   issue_flagged_at?: string | null;
   /** What went wrong, in the barista's words. */
   issue_note?: string | null;
+  /**
+   * How the order was priced and paid — written by the server when it creates the
+   * order (supabase-secure-payments.sql). All optional: older orders have none.
+   */
+  /** The running event's pricing mode when the order was placed; null = no event. */
+  pricing_mode?: PricingMode | null;
+  /** Why a $0 order was $0; null on a paid order. See src/lib/pricing.ts. */
+  free_reason?: FreeReason | null;
+  /** The same drinks at menu prices — what a free or discounted order was "worth". */
+  list_subtotal?: number | null;
+  /** Stripe's fee and what actually reached the bank, once Stripe reports them. */
+  stripe_fee?: number | null;
+  stripe_net?: number | null;
+  /** 'card', 'apple_pay', 'google_pay', 'link' … — never the card number. */
+  payment_method?: string | null;
+  card_brand?: string | null;
+  /** Dollars refunded through Stripe (kept in step by the webhook). 0 = none. */
+  refunded_amount?: number | null;
+  refunded_at?: string | null;
+  /** How many drink rows the order has; stamped by the server. */
+  item_count?: number | null;
   order_items?: OrderItem[];
 }
 
@@ -198,7 +228,10 @@ export interface OrderItem {
   order_id: string;
   menu_item_id: string;
   quantity: number;
+  /** What ONE of this drink was charged at, add-ins included, after event pricing. */
   item_price: number;
+  /** The same, at menu prices (supabase-secure-payments.sql). Optional on older rows. */
+  list_price?: number | null;
   special_instructions: string | null;
   menu_item?: MenuItem;
   modifiers?: OrderItemModifier[];
@@ -215,9 +248,14 @@ export interface OrderItemModifier {
 export interface Event {
   id: string;
   name: string;
+  /** Kept in step with `pricing_mode = 'free'` by a trigger. Read pricing_mode instead. */
   is_all_free: boolean;
   is_active: boolean;
   created_at: string;
+  /** How this event prices the menu (supabase-secure-payments.sql). See src/lib/pricing.ts. */
+  pricing_mode?: PricingMode;
+  /** 0–100, for pricing_mode 'sale'. */
+  sale_percent?: number;
 }
 
 export interface EventItemPrice {

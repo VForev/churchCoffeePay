@@ -28,6 +28,8 @@ export const DEFAULT_SETTINGS: ShopSettings = {
   spam_limit_enabled: true,
   spam_max_orders: 3,
   spam_window_minutes: 10,
+  // Off until carrier registration is done — see SMS-SETUP.md.
+  sms_enabled: false,
 };
 
 export interface ShopStatus {
