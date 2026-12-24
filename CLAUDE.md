@@ -21,7 +21,7 @@ Baristas manage orders in real time on the barista dashboard. Admins manage ever
 | Auth | Supabase Auth (email/password for admin only) |
 | Payments | Stripe (card payments via Stripe.js) |
 | Real-time | Supabase Realtime (WebSocket subscriptions) |
-| SMS | None on `main` — "text me when ready" (Telnyx) lives on the `sms-text-notifications` branch |
+| SMS | Telnyx "text me when ready" — built, **off** unless `SMS_ENABLED=true` (see `SMS-SETUP.md`) |
 | QR Codes | qrcode.react |
 | Hosting | Netlify (configured for `next start --hostname 0.0.0.0`) |
 
@@ -58,15 +58,21 @@ NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY=   # pk_test_... or pk_live_...
 STRIPE_SECRET_KEY=                    # sk_test_... or sk_live_...
 STRIPE_WEBHOOK_SECRET=                # whsec_... from Stripe webhook settings
 
-# Session / Access
-ACCESS_SECRET=         # Random hex string for access control
-SESSION_SIGNING_KEY=   # Random hex string for session signing
+# Server
+SESSION_SIGNING_KEY=   # Random hex; signs the staff-PIN cookie, salts hashed IPs
+SHOP_TIMEZONE=         # e.g. America/Chicago — opening hours are checked in this zone
+STAFF_PIN=             # Optional; /tablet must enter it before taking counter orders
 
+# Texting (off until carrier registration — SMS-SETUP.md)
+SMS_ENABLED=false
+TELNYX_API_KEY=
+TELNYX_FROM_NUMBER=
+TELNYX_MESSAGING_PROFILE_ID=
 ```
 
-Texting customers when their order is ready is **not on `main`**. It was moved, complete
-(code, `supabase-sms-notifications.sql`, `SMS-SETUP.md`), to the `sms-text-notifications`
-branch while carrier registration is pending. The `twilio` package is an unused leftover.
+`.env.example` is the template. **Where each key goes in Netlify, which are secret, and
+test vs live, is `STRIPE-SETUP.md`** — hand that file to whoever sets up hosting.
+`ACCESS_SECRET` is no longer used. The `twilio` package is an unused leftover.
 
 ---
 
@@ -76,6 +82,17 @@ branch while carrier registration is pending. The `twilio` package is an unused 
 Run `supabase-schema.sql` in the **Supabase SQL Editor** (Dashboard → SQL Editor → New Query).
 
 ### Migrations (run after initial setup)
+
+**`supabase-secure-payments.sql`** — **Required for build 2.1, before anything else
+works.** Run `supabase-codes.sql` first (it checks). See *Payments and Security* below.
+Creates `place_order()` (the only way an order is created), `pending_checkouts`,
+`staff_users` / `is_admin()`, event pricing modes, the payment-metric columns, and
+replaces every wide-open RLS policy. Until it runs, **no order can be placed** — the
+server says so before charging anything. `supabase-secure-payments-rollback.sql`
+re-opens the policies in an emergency.
+
+**`supabase-sms-notifications.sql`** — `order_sms` and `shop_settings.sms_enabled`
+(default off). Only needed when texting is switched on.
 
 **`supabase-add-customer-phone.sql`** — Adds `customer_phone` column to orders.
 
@@ -199,7 +216,7 @@ nothing is recorded — `/admin/coupons` says so.
 | `/admin` | Dashboard — analytics filtered by time range and event; how long orders took; problem orders; low stock alerts |
 | `/admin/menu` | Create/edit/delete categories and menu items; reorder with ▲/▼ |
 | `/admin/modifiers` | Manage modifier groups (Size, Milk, Syrups, etc.) and individual options; reorder with ▲/▼ |
-| `/admin/events` | Event pricing profiles — activate "Everything Free" mode or custom pricing |
+| `/admin/events` | Events and their pricing — **normal / everything free / percent off / custom prices per drink and add-in**. One runs at a time |
 | `/admin/coupons` | **Codes** — each one opens ordering while closed, puts the order at the front of the line, takes money off, or any mix. Plus **Who used which code**, searchable by code or name. (`/admin/access-codes` redirects here once `supabase-codes.sql` has run) |
 | `/admin/inventory` | Track stock levels, set low-stock thresholds, log restocks |
 | `/admin/orders` | Full order history — expand rows, filter by status, search by name, archive or delete |
@@ -222,7 +239,13 @@ src/
 │   ├── barista/page.tsx             # Barista real-time dashboard
 │   ├── live/page.tsx                # Public order status screen
 │   ├── admin/                       # All admin pages
-│   └── api/checkout/route.ts        # Stripe PaymentIntent API
+│   └── api/
+│       ├── orders/prepare/route.ts  # Price the order; place it ($0) or start the card payment
+│       ├── orders/complete/route.ts # After the card: check with Stripe, make the order
+│       ├── webhooks/stripe/route.ts # Backstop: makes the order if the phone didn't; fees, refunds
+│       ├── codes/lookup/route.ts    # Checks ONE code (customers can't read the coupons table)
+│       ├── staff/                   # Staff-PIN cookie for /tablet
+│       └── sms/                     # Ready texts (off unless SMS_ENABLED=true)
 ├── components/
 │   ├── ThemeProvider.tsx            # Paints the saved colours onto every page
 │   ├── menu/SpecialtyDrink.tsx      # Drink of the day — big card, one line, sold out
@@ -230,6 +253,14 @@ src/
 │   ├── menu/MenuCard.tsx            # Item card
 │   └── ui/                          # Button, Card, Modal, Input, Badge
 ├── lib/
+│   ├── pricing.ts                   # What anything costs, in cents — shared by menu and server
+│   ├── selection.ts                 # Which add-ins are legal on which drink — shared too
+│   ├── order-contract.ts            # Browser ↔ server order API shapes
+│   ├── order-api.ts                 # Browser side: prepareOrder(), completeOrder()
+│   ├── event-pricing.ts             # Loads + live-subscribes the running event's prices
+│   ├── analytics.ts                 # Dashboard arithmetic (sales, fees, payments split)
+│   ├── server/                      # 'server-only': orders.ts, catalog.ts, codes.ts, staff.ts …
+│   ├── shop-status.ts               # Pure open/closed logic (time-zone aware), re-exported by shop.ts
 │   ├── cart-store.ts                # Client-side cart state (observer pattern)
 │   ├── shop.ts                      # Open/closed/locked logic — canOrderNow() lives here
 │   ├── order-timing.ts              # How long an order took — the only place it's computed
@@ -274,7 +305,9 @@ To create the first admin user: Auth → Users → Add User → enter email/pass
 
 Webhook endpoint to register: `https://<your-domain>/api/webhooks/stripe`
 
-Events to listen for: `payment_intent.succeeded`, `payment_intent.payment_failed`
+Events to listen for: `payment_intent.succeeded`, `payment_intent.payment_failed`,
+`payment_intent.canceled`, `charge.succeeded`, `charge.updated`, `charge.refunded`.
+Full walkthrough (keys, Netlify, test cards, go-live): **`STRIPE-SETUP.md`**.
 
 Use test card `4242 4242 4242 4242` (any future date, any CVC) for local testing.
 
@@ -567,6 +600,70 @@ Used on `/live` and `/barista`:
 
 ---
 
+## Payments and Security — build 2.1
+
+**The browser never decides what anything costs, and never creates an order.** This is
+the rule. Before it, `/api/checkout` charged whatever `amount` the page sent, and the page
+then inserted its own `orders` row (`payment_status: 'paid'`, totals and all) with the
+public anon key — which is in every page. Anyone could pay 50¢ for anything, or write a
+paid order without paying. Setup for hosting is in **`STRIPE-SETUP.md`**.
+
+### How an order is made now
+
+```
+page ──prepareOrder()──▶ /api/orders/prepare
+                          re-checks name, hours/lock, codes, every drink & add-in
+                          prices it from the DB with src/lib/pricing.ts
+                          ├─ total ≠ what the page showed → price_changed (nothing charged)
+                          ├─ $0  → place_order() now → order on the board
+                          └─ >$0 → pending_checkouts row + PaymentIntent for exactly that
+page ──Stripe.js confirmCardPayment (card number goes to Stripe, never to us)
+page ──completeOrder()──▶ /api/orders/complete ─┐
+Stripe ─webhook─────────▶ /api/webhooks/stripe ─┴▶ finalizeCheckout(): asks Stripe the PI
+                          succeeded for that amount → claims the checkout → place_order()
+```
+
+- **`place_order()` (SQL) is the only way an order is created.** One transaction: order,
+  drinks, add-ins, `item_count`, code uses, stock. Executable by `service_role` only.
+- **Exactly one order per payment**, however many finishers arrive: a claim on the
+  `pending_checkouts` row (a claim older than 60s can be re-taken), `place_order()`
+  returning the existing order for a Stripe id it has seen, and a unique index on
+  `orders.stripe_payment_id`.
+- **Everything that can refuse an order runs before the PaymentIntent exists.** After
+  the money moves nothing may say no — which is why paid orders skip the spam trigger and
+  have their codes' max uses checked up front.
+- **The webhook is the backstop.** It answers 500 until the order exists, so Stripe
+  retries for days. A phone that died after paying still gets its drink.
+- `src/lib/server/` modules start with `import 'server-only'`. **Server code must never
+  import a `'use client'` module** (`shop.ts`, `codes.ts`, `menu.ts`, `cart-store.ts` …):
+  in a route handler their exports become client references and throw. Pure logic the
+  server needs lives in pure files (`pricing.ts`, `selection.ts`, `shop-status.ts`,
+  `code-rules.ts`, `spam-limit.ts`, `staff-token.ts`, `order-request.ts`).
+- **Secrets are read inside functions, never at module load,** so a missing env var
+  can't break the build. `stripeSetup()` refuses card payments with a plain message when
+  the publishable and secret keys are different modes (test vs live).
+- **Limits:** a card-testing brake (12 unfinished checkouts per hashed IP per 10 min —
+  completed ones don't count, because the whole congregation shares one church-wifi IP),
+  and best-effort in-memory limits on code lookups and PIN attempts.
+
+### Who may write what (RLS after `supabase-secure-payments.sql`)
+
+| Tables | Everyone | Signed-in admin (`is_admin()`) |
+|---|---|---|
+| `orders` | read; update & delete (the barista board) — **but a trigger refuses any change to money or identity columns** from a browser | same |
+| `order_items`, `order_item_modifiers` | read | read |
+| menu, events, event prices, settings, hours, specialty, theme, labels | read; anon may set `is_sold_out` only (the 86 tab) | write |
+| `coupons`, `code_uses`, `access_codes`, inventory, `item_ingredients` | nothing | read/write |
+| `pending_checkouts`, `staff_users`, `order_sms` | nothing (server only) | nothing |
+
+**Nobody but the server can insert an order.** "Admin" means a row in `staff_users`, not
+merely signed in — with sign-ups on, anyone could make themselves `authenticated`. The
+migration enrols every existing auth user. `src/lib/admin-errors.ts` turns an RLS refusal
+into "your login isn't on the admin list", and `/admin` shows a bar when that's true.
+
+**Known gap, on purpose:** `/barista` still has no login, so anyone with its URL can move
+or delete orders and 86 drinks. They cannot touch a price, total or payment.
+
 ## Straight to Payment — There Is No Cart Screen
 
 Tapping **Order** on the menu goes **straight to `/checkout`**. There is no cart drawer in
@@ -630,6 +727,17 @@ took** panel (see below), a **Problem orders** panel (see *Problem-order stats* 
 **$3 Coffee & Tea gift** panel (see *Who said yes to the $3* below), and
 a per-event comparison table (click a row to filter the whole page to that event).
 Cancelled orders are excluded everywhere.
+
+**Money, honestly named** (`src/lib/analytics.ts`, shared with `/admin/orders`):
+**Sales** is drinks after discounts (`total − tip_amount`), **Donations** is the counter
+donation, **Collected by card** is paid orders minus refunds, plus **Refunds**, **Stripe
+fees** and **Net to bank** (from the webhook; partial coverage is shown as "n of m", never
+estimated). A **Payments** panel splits paid / free-event / free-code / write-in /
+menu-free / unpaid (unpaid should be 0 now — it's an alarm) using `orders.free_reason`,
+plus card vs Apple Pay vs Google Pay and **value given away** (`list_subtotal` minus what
+was charged). Also sales by drink and by category, discounts by code, orders by weekday,
+pricing mode per event, and **Download CSV** (formula-injection safe). The query pages past
+PostgREST's 1,000-row cap and drops missing migration columns one at a time.
 
 **Event tagging:** orders now save `event_id` — whatever event was active when the order
 was placed. Orders taken **before this change have `event_id = NULL`** and show up under
@@ -744,35 +852,26 @@ stopped at three rather than going higher.
 
 ### A charged card that never became an order
 
-If Stripe took the money and the `orders` insert then failed, `/checkout` throws
-`ChargedWithoutOrderError`: the buttons **stay down permanently** and a red notice tells
-them to show the screen to the barista and not pay again. Handing the buttons back there
-invites somebody whose money has already gone to pay twice for one coffee. It is a
-deliberate dead end — the only fix is a person at the counter.
+If Stripe took the money and the order could not be made, `completeOrder()` answers
+`charged_without_order` and the page throws `ChargedWithoutOrderError`: the buttons
+**stay down permanently** and a red notice tells them to show the screen to the barista
+and not pay again. Handing the buttons back there invites somebody whose money has
+already gone to pay twice for one coffee. On `/tablet` the same state holds until the
+barista deliberately taps *Start a new order*. Stripe's webhook keeps retrying in the
+background, so the order usually still turns up on the board.
 
-### Drinks that don't save
+**Once the card details have left the page, an unclear outcome is never a retry.** A
+thrown Stripe.js call, a dropped connection, a `processing` status — all go to
+`completeOrder()`, which asks the server, which asks Stripe. Only Stripe saying the
+money did not move hands the button back.
 
-Drink rows go in one at a time after the card is charged, and a failure used to be
-swallowed — a paid order on the board one drink short, with nothing anywhere saying so.
-Now both `/checkout` and `/tablet`:
+### Drinks can no longer half-save
 
-- count what actually landed, and pass **that** to `markOrderItemsComplete()`. Claiming a
-  drink that never arrived strands the whole order's labels behind a cup that isn't coming
-  (see *One label per cup*).
-- call `flagOrderIssue()` (`src/lib/order-issues.ts`) so the order comes up **red on the
-  barista board** naming what's missing. Best-effort — a shop without
-  `supabase-order-issues.sql` just doesn't get the red.
-
-### Inserting the order row — `src/lib/order-insert.ts`
-
-`giving_intent`, `device_id` and `event_id` all come from migrations a shop may not have
-run, and on the mobile path the card is charged **before** the insert. A rejected column
-there is not a missing metric, it's a charged customer with no drink. `insertOrderRow()`
-tries the full row and drops whichever of those three the database says it hasn't got — a
-rejected insert inserts nothing, which is what makes the retry safe. Anything that is
-*not* one of those three surfaces as the error it is; a failure to write `total` must
-never be papered over by dropping the price. `npm run test:order-insert` covers the error
-parsing.
+The order, every drink, every add-in, `item_count`, the code uses and the stock
+deduction are written by one `place_order()` call in one transaction. The board and the
+print agent never see an order with half its drinks, and there is no "missing item"
+flag to raise any more. `insertOrderRow()`, `markOrderItemsComplete()` and
+`recordCodeUses()` are gone with the browser inserts they served.
 
 ## Stopping Spam Orders
 
@@ -789,18 +888,19 @@ tab. The trigger is on `BEFORE INSERT ON orders` and is the enforcement; everyth
 trigger.**
 
 - **`/tablet` is never limited.** It's `order_source = 'counter'` and would trip the limit
-  within one busy minute. A limit is about the public, not about stopping staff serving the
+  within one busy minute. The server only accepts `counter` from a device unlocked with
+  `STAFF_PIN` (when one is set) — otherwise any phone could claim to be the tablet. A limit is about the public, not about stopping staff serving the
   queue in front of them.
 - **Matched on device OR name.** `orders.device_id` is a random string in localStorage
   (`src/lib/device.ts`) — not a fingerprint, not a login, just "the same browser as five
   seconds ago". Clearing storage doesn't hand anyone a fresh allowance, because the name
   still matches. Nothing here catches someone with two phones, and nothing needs to.
-- **Checkout checks BEFORE charging.** The trigger fires on the insert, which in the
-  checkout flow happens *after* Stripe has taken the money — being refused there would mean
-  a charged customer with no order. So `checkSpamLimit()` reads the count up front, and
-  that's the path customers actually hit. If the two are ever raced (two tabs submitted
-  together) and the card was already charged, the message says so and sends them to the
-  barista rather than swallowing it.
+- **Paid orders are checked BEFORE charging, by the server.** The trigger skips
+  `payment_status = 'paid'` (`supabase-secure-payments.sql` §5): by the time a paid order
+  is written the money has moved, and refusing it would be a charged customer with no
+  order. So `prepareOrder()` in `src/lib/server/orders.ts` counts exactly the way the
+  trigger does before it creates the PaymentIntent. Free orders are still held by the
+  trigger itself. Only the server can write a `paid` row, so the exemption can't be abused.
 - **Write-in orders matter most.** `CustomOrderBox` takes no card at all, which makes it the
   easiest thing on the site to hammer — the limit's own words go straight to the customer
   there.
@@ -849,9 +949,9 @@ rest never came out. Worst on `/tablet`, where orders are biggest.
 
 Two guards, and the agent needs neither to be perfect:
 
-- The app stamps **`orders.item_count`** once every drink row is in (`markOrderItemsComplete`
-  in `src/lib/label-print.ts`). The agent waits for that many drinks. Best-effort on the app
-  side — an order must still go through on a database that's a migration behind.
+- **`orders.item_count`** is stamped by `place_order()` in the same transaction as the
+  drinks, so on build 2.1 an order arrives complete. The agent still waits for that many
+  drinks, which keeps it safe against an older database.
 - Failing that (no migration, or a browser that died mid-insert) the agent waits for the
   drink count to **stop growing** — 2s of no new rows — and gives up after 15s and prints
   what's there. A late cup beats no cup.
@@ -1104,14 +1204,25 @@ used to appear to do nothing.
 `item_modifier_groups.display_order` still exists but is ignored: it was never set to
 anything meaningful, and sorting by it was silently overriding the admin's chosen order.
 
-## Events / Free Mode
+## Events and Pricing Modes
 
-Create an event at `/admin/events`. When you activate an event with "All Free" checked:
-- Every item and modifier shows as $0 on the customer menu
-- Checkout skips Stripe payment entirely
-- Orders are marked `payment_status: 'free'`
+`/admin/events`. Each event has a `pricing_mode` (`supabase-secure-payments.sql`):
 
-Only one event can be active at a time.
+| Mode | Effect |
+|---|---|
+| `normal` | Menu prices; the event only tags orders for the reports |
+| `free` | Every drink and add-in $0; no card; `payment_status: 'free'` |
+| `sale` | `sale_percent`% off every drink and add-in, rounded per part to the cent |
+| `custom` | `event_item_prices` / `event_modifier_prices` rows set prices; no row = menu price |
+
+- **All of it is `src/lib/pricing.ts`.** The menu, the sheet, the cart, the tablet and the
+  server all call the same functions, in integer cents. Never compute a price anywhere
+  else — the browser's number is a preview; the server's is the charge.
+- `is_all_free` still exists and a trigger keeps it equal to `pricing_mode = 'free'`.
+  Read `pricing_mode`.
+- One active event is enforced by a unique index, and `events` is on realtime, so
+  switching one re-prices every open menu within a second.
+- A menu-free item (`menu_items.is_free`) has always still charged for its add-ins.
 
 ---
 
@@ -1374,8 +1485,8 @@ Max uses and expiry apply to every job, including opening ordering.
 
 **`code_uses`** gets a row for every code on every order — `/checkout`, `/tablet` and
 write-ins alike — with the name, when, phone or counter, and what it actually did on that
-order (opened ordering, priority, how much off). `recordCodeUses()` in `src/lib/codes.ts`
-writes it.
+order (opened ordering, priority, how much off). `place_order()` writes it, inside the
+order's own transaction.
 
 - Searched at the bottom of `/admin/coupons`: type a code to see everyone who used it, or a
   name to see every code they used. Each code's **Who used it** link does the first. A
@@ -1386,8 +1497,12 @@ writes it.
   `coupons.times_used` in one statement, so two phones taking a code's last use at once
   can't both read the old count. Without the migration the old client-side increment runs
   instead, so max uses still hold.
-- **Best-effort.** It runs after the order is in (and on `/checkout`, after the card is
-  charged); a failure is a missing line in a report, never a lost order.
+- **Best-effort.** A failure inside `place_order()` is caught in its own sub-block — a
+  missing line in a report, never a lost order.
+- **Customers can't read `coupons` any more.** `lookupCode()` / `verifyAccessCode()` keep
+  their signatures but ask `/api/codes/lookup`, which answers about one code and never
+  lists them. Max uses on a free order are checked under a row lock in `place_order()`;
+  on a paid order, before the card is charged.
 - Back-filled from `orders.coupon_id` for coupons. Unlocks were never recorded before, so
   the history of those starts when the migration runs.
 
@@ -1407,9 +1522,19 @@ writes it.
   screen invites a conversation nobody wants mid-rush.
 - Priority comes from **either** code on the order — the one in the code box or the one
   that opened the shop — and a write-in placed with a priority code is priority too.
-- `is_priority` is only sent on the insert when it's true, and `insertOrderRow()` drops it if
-  the column is missing — on the checkout path the card is already charged, and an
-  expedite flag is never worth losing an order over.
+- `is_priority` is decided by the server from the codes it looked up itself, and written by
+  `place_order()`; a phone can't mark its own order priority.
+
+## Texting When Ready (Telnyx) — built, switched off
+
+"Text me when it's ready" is on this branch but **sends nothing** unless the server has
+`SMS_ENABLED=true` **and** the Telnyx keys **and** `/admin/settings` has it ticked
+(default off). It waits on 10DLC carrier registration — `SMS-SETUP.md` has the go-live
+steps. The phone number rides along with the order request and is written by the server
+(`attachReadyText()` in `src/lib/server/sms.ts`); there is no public subscribe endpoint,
+because the old one let anyone attach any number to any order. A number gets at most 5
+orders' texts per 24h, at most 3 send attempts per order, and is wiped once sent or after
+24h. Moving a card Making → Ready on `/barista` triggers the send.
 
 ## Coupons On/Off
 
@@ -1422,7 +1547,8 @@ Turning it off doesn't delete anything. Codes at `/admin/coupons` stay exactly a
 ## Inventory Tracking
 
 - Link ingredients to menu items and modifiers at `/admin/inventory`
-- Stock automatically deducts when orders are placed
+- Stock deducts inside `place_order()` for **every** order (phone, counter, write-in),
+  subtracting in the database so two orders at once both count
 - Low-stock alerts appear on the admin dashboard
 - Manually log restocks with notes
 
@@ -1432,7 +1558,11 @@ Turning it off doesn't delete anything. Codes at `/admin/coupons` stay exactly a
 
 The `/tablet` page is designed for a tablet in landscape mode at the coffee stand. After the barista builds the order and the customer pays:
 
-**Future Stripe Terminal integration:** To add a physical card reader (tap-to-pay), use **Stripe Terminal** — it works natively with the existing Stripe setup. The payment step in `/tablet/page.tsx` is isolated in `PaymentPanel` to make this swap straightforward. See: https://stripe.com/terminal
+**Staff PIN.** When `STAFF_PIN` is set, `/tablet` shows `StaffPinGate` until the PIN is
+entered; the server then sets a signed, httpOnly cookie for 30 days. Without it the server
+refuses `counter` orders (they skip opening hours and the spam limit).
+
+**Future Stripe Terminal integration:** To add a physical card reader (tap-to-pay), use **Stripe Terminal** — it works natively with the existing Stripe setup. Payment on `/tablet` goes through the same `prepareOrder()` → confirm → `completeOrder()` path as the phone, so a reader would replace only the confirm step. See: https://stripe.com/terminal
 
 ---
 
@@ -1599,9 +1729,13 @@ For Netlify:
 1. Go to `/admin/settings` → **Donations**
 2. Untick "Ask customers for a donation" — the box disappears from checkout and the tablet
 
-**Run a free event (e.g., Sunday service):**
-1. Go to `/admin/events`
-2. Create or activate an event with "All Free" checked
+**Run a free event, a sale, or special prices:**
+1. Go to `/admin/events` → **+ Event**
+2. Pick **Everything free**, **Percent off** (and the %), or **Custom prices** (set
+   drinks and add-ins individually; blank keeps the menu price)
+3. **Activate.** Every open menu re-prices within a second; only one event runs at a time
+
+**Connect Stripe / move to live keys:** follow `STRIPE-SETUP.md` start to finish.
 
 **Share the live order board with customers:**
 - Put `https://<your-domain>/live` on the screen at the coffee stand — no giving box on it

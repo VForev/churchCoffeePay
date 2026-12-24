@@ -102,9 +102,10 @@ NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY=pk_test_...
 STRIPE_SECRET_KEY=sk_test_...
 STRIPE_WEBHOOK_SECRET=whsec_...
 
-# Session / access control
-ACCESS_SECRET=<random hex>
-SESSION_SIGNING_KEY=<random hex>
+# Server
+SESSION_SIGNING_KEY=<random hex>   # openssl rand -hex 32
+SHOP_TIMEZONE=America/Chicago      # your zone; opening hours are checked in it
+STAFF_PIN=                         # optional PIN for /tablet
 ```
 
 Anything prefixed `NEXT_PUBLIC_` is bundled into the browser build. The service role key and Stripe secret key are read only inside API routes (`src/app/api/`) and must never appear in a client component.
@@ -250,176 +251,34 @@ The admin sidebar also carries quick links that open `/barista`, `/live`, and `/
 
 ## How ordering works, end to end
 
-Take a mobile order that costs $8.50 with a $1.50 tip.
+Take a phone order for a latte with oat milk, during a "50% off" event.
 
-1. **Browse.** The customer opens `/`, taps a latte, picks Large + Oat Milk + Vanilla in the modifier modal, and confirms. `cartStore.addItem()` computes the line total as base price plus modifier adjustments and notifies every subscribed component.
-
-2. **Checkout.** They go to `/checkout`, type their name, pick a 15% tip. The cart recalculates: `total = (subtotal - discount) + tip`.
-
-3. **Payment intent.** The browser POSTs the amount in cents to `/api/checkout`. That route runs on the server, creates a Stripe Payment Intent with the secret key, and returns only the `client_secret`.
-
-4. **Card confirmation.** Stripe.js calls `confirmCardPayment()` with the card details. The card number never touches our server — it goes from the browser straight to Stripe.
-
-5. **Order written.** On success the client inserts the `orders` row (`payment_status: 'paid'`, `stripe_payment_id` set), then one `order_items` row per line, then the `order_item_modifiers` rows for each line's selections.
-
-6. **Side effects.** If a coupon was used, its `times_used` is incremented. Then, for every item and every modifier, the app looks up linked ingredients in `item_ingredients`, subtracts the used quantity from `inventory_items.current_stock`, and writes an `inventory_log` row with `reason: 'order'`.
-
-7. **Broadcast.** Postgres fires the change, Supabase Realtime pushes it, and `/barista` and `/live` both refetch. The barista sees the new ticket before the customer has put their phone away.
-
-8. **Confirmation.** The customer is redirected to `/checkout/confirmation` with their name and estimated wait.
-
-The counter flow at `/tablet` is identical from step 3 onward — the only difference is that `order_source` is `'counter'` instead of `'mobile'`.
-
-A Stripe webhook at `/api/webhooks/stripe` listens for `payment_intent.succeeded` and `payment_intent.payment_failed`. It verifies the signature against `STRIPE_WEBHOOK_SECRET` and, when a payment intent carries an `access_session_id`, marks that access session consumed.
-
----
-
-## Core concepts
-
-### The cart
-
-`src/lib/cart-store.ts` is a small hand-rolled store — no Redux, no Zustand. A module-level `state` object, a `Set` of listener callbacks, and a `notify()` that calls them all. Components subscribe through the `useCart()` hook in `src/lib/hooks.ts`, which wraps React's `useSyncExternalStore`.
-
-Every mutation (`addItem`, `removeItem`, `updateQuantity`, `setTip`, `applyCoupon`) runs `recalculate()` before notifying, so subtotal, discount, and total are always consistent when a component reads them.
-
-The cart is **client-side only and not persisted**. Refreshing the page empties it. That's deliberate: a stale cart on a shared tablet is worse than no cart.
-
-### Modifiers
-
-A **modifier group** is a question ("What size?"). A **modifier** is an answer ("Large, +$0.75"). Groups are linked to items through the `item_modifier_groups` join table, so one Syrups group can serve every drink on the menu.
-
-Groups have two flags:
-
-- `is_required` — the customer must choose at least one option before adding the item
-- `allow_multiple` — the customer can select several (syrups, extra shots)
-
-The selector UI adapts to size. Under 8 options it renders a button grid. At 8 or more — a 30-syrup list, say — it automatically switches to a searchable, scrollable list with removable chips for what's been picked. You don't configure this; it's based on the option count.
-
-### Order status flow
-
-```
-pending ──► in_progress ──► ready ──► completed
-   │             │            │
-   └─────────────┴────────────┴──────► cancelled
-```
-
-`/barista` drives the happy path. `/admin/orders` can set any status, including `cancelled`.
-
-Payment status is tracked separately as `unpaid`, `paid`, or `free`. An order can be `ready` and `free`, or `completed` and `paid` — the two axes are independent.
-
-### Wait time estimates
-
-One minute per item, across the whole queue.
-
-```
-estimatedMinutes = (items in every pending/in_progress order placed before yours)
-                 + (items in your order)
-```
-
-Three orders ahead of you with 2, 1, and 3 items, and your order has 2 items → 8 minutes.
-
-`/live` takes it one step further and shows a live countdown: it computes `createdAt + estimatedMinutes`, subtracts the current clock, and clamps at zero. So a number that says "4 min" actually ticks down to "3 min" while you watch.
-
-The same number is shown on `/`, `/checkout`, and the confirmation page so the customer's expectation is set before they pay.
-
-### Events and free mode
-
-An **event** is a pricing profile. Create one at `/admin/events`, tick **All Free**, activate it, and:
-
-- every item and modifier renders as `Free` on the customer menu and tablet
-- checkout skips Stripe entirely
-- orders are stored with `payment_status: 'free'` and a `total` of `0`
-
-Only one event can be active at a time. Events can also carry per-item and per-modifier price overrides (`event_item_prices`, `event_modifier_prices`) if you want a Sunday discount rather than a giveaway.
-
-Deactivating the event immediately restores normal pricing everywhere — no rebuild, no redeploy.
-
-### Coupons
-
-Three discount types:
-
-| Type | Behavior |
-|------|----------|
-| `percentage` | `discount = subtotal × (value / 100)` |
-| `fixed_amount` | `discount = min(value, subtotal)` — never goes negative |
-| `free_item` | `discount = subtotal` — the entire order is free |
-
-Coupons can carry an expiry date and a max-uses cap. The checkout page checks both before applying, and `times_used` is incremented after a successful order.
-
-Note that tips are added *after* the discount, so a "free order" coupon still lets someone tip.
-
-### Inventory
-
-Link ingredients to menu items and modifiers at `/admin/inventory`. When an order is placed, the app walks every item and every selected modifier, finds the linked ingredients, and deducts `quantity_used × quantity` from stock.
-
-Every deduction writes an `inventory_log` row. Restocks and manual corrections write log rows too, with `reason` set to `restock`, `adjustment`, or `waste`. Items below their `low_stock_threshold` surface as alerts on the admin dashboard.
-
-Inventory is tracked, not enforced — running out of oat milk does not stop someone from ordering an oat milk latte. It just shows up red on the dashboard.
-
-### Real-time updates
-
-Both `/barista` and `/live` open a Supabase Realtime channel and refetch on any change to the `orders` table:
-
-```typescript
-const channel = supabase
-  .channel('barista-orders')
-  .on('postgres_changes', { event: '*', schema: 'public', table: 'orders' }, () => {
-    fetchOrders();
-  })
-  .subscribe();
-
-return () => { supabase.removeChannel(channel); };
-```
-
-Refetching the whole list on every change is not the most efficient thing possible, but at church-coffee-stand volume it's a handful of rows and it's impossible to get out of sync.
-
-This only works if `orders` and `order_items` are in the `supabase_realtime` publication. See [Database setup](#database-setup) — it's a manual step.
-
----
-
-## Data model
-
-```
-categories ──< menu_items ──< item_modifier_groups >── modifier_groups ──< modifiers
-                   │                                                          │
-                   │                                                          │
-orders ──< order_items ──< order_item_modifiers ──────────────────────────────┘
-  │
-  ├── coupons          (which code was used)
-  └── events           (which pricing profile was active)
-
-inventory_items ──< item_ingredients >── menu_items / modifiers
-       │
-       └──< inventory_log ──> orders
-```
-
-Key tables:
-
-- **`orders`** — customer name, status, `subtotal` / `discount_amount` / `tip_amount` / `total`, payment status, Stripe payment id, source (`counter` or `mobile`), `archived_at` for soft delete
-- **`order_items`** — one row per line in the cart, with `quantity`, the `item_price` actually charged, and special instructions
-- **`order_item_modifiers`** — one row per selected option, storing the `price_adjustment` at the time of sale
-
-Prices are stored as `decimal(10,2)` **dollars**, not cents. The one place cents appear is the Stripe call, which multiplies by 100 right before creating the Payment Intent.
-
-Order items and their modifiers snapshot the price they were sold at. Raising the price of a latte tomorrow doesn't rewrite yesterday's receipts.
+1. **Browse.** The customer taps a latte and picks Large + Oat Milk. The price shown comes from `src/lib/pricing.ts` with the running event applied. It's a preview.
+2. **Place order.** `/checkout` sends the server **what** they want (item ids, add-in ids, quantities, any code typed) and the total it showed. It does not send prices.
+3. **The server prices it** (`POST /api/orders/prepare`). It re-checks the name, opening hours, codes and every drink and add-in, then works the total out from the database with the same `pricing.ts`.
+   - If the total differs from what the screen showed, nothing is charged and the customer sees the new total.
+   - If it's $0, the order is made right away.
+   - Otherwise the server saves a pending checkout and creates a Stripe PaymentIntent for exactly its own total.
+4. **Card.** Stripe.js confirms the card. The card number goes from the browser straight to Stripe.
+5. **Order made** (`POST /api/orders/complete`). The server asks Stripe whether that payment succeeded for that amount, then calls the `place_order()` database function. That one transaction writes the order, the drinks, the add-ins, the code uses and the stock deduction. If the phone never gets here, Stripe's webhook does the same thing. Either way there is one order.
+6. **Broadcast.** Realtime pushes the new order to `/barista` and `/live`.
 
 ---
 
 ## API routes
 
-Only two things run on the server. Everything else talks to Supabase directly from the browser.
+The browser can read the menu and the board, but it can't create orders or change prices. Those go through the server:
 
-#### `POST /api/checkout`
+| Route | Does |
+|---|---|
+| `POST /api/orders/prepare` | Prices and checks an order; places it if it's $0, or returns a Stripe client secret for the server's total |
+| `POST /api/orders/complete` | After the card: confirms the payment with Stripe and makes the order |
+| `POST /api/webhooks/stripe` | Signature-checked backstop that makes the order if the phone didn't, and records fees and refunds |
+| `POST /api/codes/lookup` | Checks one code. The coupons table isn't readable from the browser |
+| `GET/POST /api/staff/*` | The staff-PIN cookie that lets `/tablet` take counter orders |
+| `GET /api/sms`, `POST /api/sms/order-ready` | Ready texts. Off unless `SMS_ENABLED=true` |
 
-Takes `{ amount }` in cents, rejects anything under `50` (Stripe's minimum charge), creates a Payment Intent with `automatic_payment_methods` enabled, and returns `{ clientSecret }`. The Stripe secret key never leaves this file.
-
-#### `POST /api/webhooks/stripe`
-
-Verifies the `stripe-signature` header against `STRIPE_WEBHOOK_SECRET`, then handles `payment_intent.succeeded` by marking the associated access session consumed. Uses the service-role Supabase client from `src/lib/access.ts` so it can write regardless of RLS. Register it in the Stripe dashboard at:
-
-```
-https://<your-domain>/api/webhooks/stripe
-```
+Register the webhook at `https://<your-domain>/api/webhooks/stripe`. **`STRIPE-SETUP.md`** lists the events and covers keys, Netlify, test cards and going live.
 
 ---
 
@@ -535,7 +394,9 @@ To deploy:
 
 **Queries fail with "column archived_at does not exist".** You skipped `supabase-archive-orders.sql`. Run it.
 
-**Payment fails with "Invalid amount".** `/api/checkout` rejects anything under 50 cents — that's Stripe's floor. A near-zero order should be taking the free path instead; check whether the total is genuinely `0`.
+**Checkout says something "isn't set up".** It names what's missing: usually `supabase-secure-payments.sql` not run yet, or test and live Stripe keys mixed. See `STRIPE-SETUP.md`.
+
+**"This order comes to $0.xx, which is too small to pay by card".** Stripe won't charge under 50¢. A code left the total between 1¢ and 49¢. Remove the code, or make it a 100% code.
 
 **Webhook returns 400.** The signature isn't validating. The `STRIPE_WEBHOOK_SECRET` in your environment has to match the specific endpoint in the Stripe dashboard, and test-mode and live-mode endpoints have different secrets.
 
